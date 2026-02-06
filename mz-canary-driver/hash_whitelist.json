@@ -1,0 +1,10 @@
+{
+    "hash_whitelist": [
+        "2066651bcba4ba23b79b45c813994fe7e7b71a29e0f50915a9d0681bce4d4a50", // explorer.exe - Windows 탐색기
+        "3a39b900e3bfbf384acd13f0fc2329fa8d42b61e993d8ed5adf3a1428005d26", // svchost.exe - Windows 서비스 호스트
+        "7acd545afee1c8c9210b4bb6aa73d93b35d6aad2e330ec94bbcd2732dc8008c0", // msmpeng.exe - Windows Defender 맬웨어 방지 서비스
+        "6ee45d09b7b6c6de09b8cd68d83bc80ba442b5533894113ba543ecf7301cc0a5", // SearchIndexer.exe - Windows 검색 인덱서
+        "9861576c544d24fb3f90e9a1e4b1aac06fedd6111f8b8d0f10db49628dfbf511", // SearchProtocolHost.exe - Windows 검색 프로토콜 호스트
+        "56b59a0d0dcbbba888b310570e6dceeddf6bbdd89e5814cc67b8904502e1cbf0" // hxd.exe - HxD 헥스 에디터
+    ]
+}
