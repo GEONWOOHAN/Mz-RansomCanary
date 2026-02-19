@@ -1,5 +1,11 @@
-#include <windows.h>
+#pragma once
 
+//
+// Common.hpp
+// Fixed-width type aliases for the usermode monitor component.
+//
+
+#include <windows.h>
 #include <cstdint>
 
 using u8  = uint8_t;

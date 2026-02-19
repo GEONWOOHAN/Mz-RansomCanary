@@ -30,8 +30,6 @@
 # )
 # target_link_libraries(KmdfCppDriver KmdfCppLib)
 #
-cmake_minimum_required(VERSION 3.20)
-
 if(DEFINED ENV{WDKContentRoot})
     file(GLOB WDK_NTDDK_FILES
         "$ENV{WDKContentRoot}/Include/*/km/ntddk.h"
@@ -120,14 +118,21 @@ endforeach(LIBRARY)
 unset(WDK_LIBRARIES)
 
 function(wdk_add_driver _target)
-    cmake_parse_arguments(WDK "" "KMDF;WINVER" "" ${ARGN})
+    cmake_parse_arguments(_WDK "" "KMDF;WINVER" "" ${ARGN})
 
-    add_executable(${_target} ${WDK_UNPARSED_ARGUMENTS})
+    # Per-target WINVER override; falls back to the global WDK_WINVER cache variable.
+    if(_WDK_WINVER)
+        set(_winver ${_WDK_WINVER})
+    else()
+        set(_winver ${WDK_WINVER})
+    endif()
+
+    add_executable(${_target} ${_WDK_UNPARSED_ARGUMENTS})
 
     set_target_properties(${_target} PROPERTIES SUFFIX ".sys")
     set_target_properties(${_target} PROPERTIES COMPILE_OPTIONS "${WDK_COMPILE_FLAGS}")
     set_target_properties(${_target} PROPERTIES COMPILE_DEFINITIONS
-        "${WDK_COMPILE_DEFINITIONS};$<$<CONFIG:Debug>:${WDK_COMPILE_DEFINITIONS_DEBUG}>;_WIN32_WINNT=${WDK_WINVER}"
+        "${WDK_COMPILE_DEFINITIONS};$<$<CONFIG:Debug>:${WDK_COMPILE_DEFINITIONS_DEBUG}>;_WIN32_WINNT=${_winver}"
     )
     set_target_properties(${_target} PROPERTIES LINK_FLAGS "${WDK_LINK_FLAGS}")
 
@@ -147,11 +152,11 @@ function(wdk_add_driver _target)
         $<$<STREQUAL:${CMAKE_GENERATOR_PLATFORM},win32>:WDK::BUFFEROVERFLOWK WDK::MEMCMP>
     )
 
-    if(DEFINED WDK_KMDF)
-        target_include_directories(${_target} SYSTEM PRIVATE "${WDK_ROOT}/Include/wdf/kmdf/${WDK_KMDF}")
+    if(DEFINED _WDK_KMDF)
+        target_include_directories(${_target} SYSTEM PRIVATE "${WDK_ROOT}/Include/wdf/kmdf/${_WDK_KMDF}")
         target_link_libraries(${_target}
-            "${WDK_ROOT}/Lib/wdf/kmdf/${WDK_PLATFORM}/${WDK_KMDF}/WdfDriverEntry.lib"
-            "${WDK_ROOT}/Lib/wdf/kmdf/${WDK_PLATFORM}/${WDK_KMDF}/WdfLdr.lib"
+            "${WDK_ROOT}/Lib/wdf/kmdf/${WDK_PLATFORM}/${_WDK_KMDF}/WdfDriverEntry.lib"
+            "${WDK_ROOT}/Lib/wdf/kmdf/${WDK_PLATFORM}/${_WDK_KMDF}/WdfLdr.lib"
         )
 
         if(CMAKE_SIZEOF_VOID_P EQUAL 4)
@@ -169,13 +174,20 @@ function(wdk_add_driver _target)
 endfunction()
 
 function(wdk_add_library _target)
-    cmake_parse_arguments(WDK "" "KMDF;WINVER" "" ${ARGN})
+    cmake_parse_arguments(_WDK "" "KMDF;WINVER" "" ${ARGN})
 
-    add_library(${_target} ${WDK_UNPARSED_ARGUMENTS})
+    # Per-target WINVER override; falls back to the global WDK_WINVER cache variable.
+    if(_WDK_WINVER)
+        set(_winver ${_WDK_WINVER})
+    else()
+        set(_winver ${WDK_WINVER})
+    endif()
+
+    add_library(${_target} ${_WDK_UNPARSED_ARGUMENTS})
 
     set_target_properties(${_target} PROPERTIES COMPILE_OPTIONS "${WDK_COMPILE_FLAGS}")
     set_target_properties(${_target} PROPERTIES COMPILE_DEFINITIONS
-        "${WDK_COMPILE_DEFINITIONS};$<$<CONFIG:Debug>:${WDK_COMPILE_DEFINITIONS_DEBUG};>_WIN32_WINNT=${WDK_WINVER}"
+        "${WDK_COMPILE_DEFINITIONS};$<$<CONFIG:Debug>:${WDK_COMPILE_DEFINITIONS_DEBUG}>;_WIN32_WINNT=${_winver}"
     )
 
     target_include_directories(${_target} SYSTEM PRIVATE
@@ -184,7 +196,7 @@ function(wdk_add_library _target)
         "${WDK_ROOT}/Include/${WDK_VERSION}/km/crt"
     )
 
-    if(DEFINED WDK_KMDF)
-        target_include_directories(${_target} SYSTEM PRIVATE "${WDK_ROOT}/Include/wdf/kmdf/${WDK_KMDF}")
+    if(DEFINED _WDK_KMDF)
+        target_include_directories(${_target} SYSTEM PRIVATE "${WDK_ROOT}/Include/wdf/kmdf/${_WDK_KMDF}")
     endif()
 endfunction()

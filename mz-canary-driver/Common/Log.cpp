@@ -1,8 +1,19 @@
 #include "Log.hpp"
 
-
 namespace Log
 {
+
+// ASCII-range-only wide-to-narrow conversion; non-ASCII characters are replaced with '?'.
+static void
+WideToNarrow(const wchar_t* src, char* dst, size_t dstSize)
+{
+    size_t i;
+    for ( i = 0; i < dstSize - 1 && src[i] != L'\0'; i++ )
+    {
+        dst[i] = (src[i] < 128) ? (char)src[i] : '?';
+    }
+    dst[i] = '\0';
+}
 
 void
 Log(_In_ const wchar_t* FormatString, ...)
@@ -11,18 +22,7 @@ Log(_In_ const wchar_t* FormatString, ...)
     va_start(args, FormatString);
 
     char narrowFormat[1024] = {0};
-
-    for (size_t i = 0; i < 1023 && FormatString[i] != L'\0'; i++)
-    {
-        if ( FormatString[i] < 128 )
-        {
-            narrowFormat[i] = (char)FormatString[i];
-        }
-        else
-        {
-            narrowFormat[i] = '?';
-        }
-    }
+    WideToNarrow(FormatString, narrowFormat, sizeof(narrowFormat));
 
     if ( KeGetCurrentIrql() <= DISPATCH_LEVEL )
     {
@@ -49,17 +49,7 @@ ntperror(_In_ const wchar_t* prefix, _In_ NTSTATUS Status)
     char narrowPrefix[256] = {0};
     if ( prefix )
     {
-        for ( size_t i = 0; i < 255 && prefix[i] != L'\0'; i++ )
-        {
-            if ( prefix[i] < 128 )
-            {
-                narrowPrefix[i] = (char)prefix[i];
-            }
-            else
-            {
-                narrowPrefix[i] = '?';
-            }
-        }
+        WideToNarrow(prefix, narrowPrefix, sizeof(narrowPrefix));
     }
 
     if ( KeGetCurrentIrql() <= DISPATCH_LEVEL )

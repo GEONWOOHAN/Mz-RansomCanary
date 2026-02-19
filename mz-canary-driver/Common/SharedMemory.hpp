@@ -1,49 +1,55 @@
 #pragma once
 
+//
+// SharedMemory.hpp
+// Lock-free circular queue shared between the minifilter driver and the
+// usermode monitor. The kernel is the sole owner of queue initialization;
+// usermode connects after the driver is loaded and synchronizes ReadPos
+// to the current WritePos to avoid processing stale events.
+//
+
 #ifdef KERNEL_MODE
 #include <fltKernel.h>
 #else
 #include <Windows.h>
 #endif
 
-#define SHARED_MEMORY_SIZE 32768  // 32KB (충분한 크기)
+#define SHARED_MEMORY_SIZE 32768
 #define SHARED_SECTION_NAME L"\\BaseNamedObjects\\CanaryMonitorSharedMem"
 
-// 큐 크기: 32개 슬롯 (sizeof(CANARY_EVENT)=~412 bytes, 32*412=13,184 < 32,768)
+// Queue capacity. Each CANARY_EVENT is ~424 bytes; 32 slots fit in 32 KB.
 #define CANARY_QUEUE_SIZE 32
 
-// 개별 이벤트 구조체
+// Per-event record written by the kernel and consumed by usermode.
 typedef struct _CANARY_EVENT
 {
-    ULONG SuspendedPid;              // 의심 프로세스 PID
-    WCHAR ProcessName[64];           // 프로세스 이름
-    WCHAR CanaryFilePath[128];       // 카나리 파일 경로
-    LARGE_INTEGER DetectionTime;     // 탐지 시각
-    ULONG IrpType;                   // IRP 타입
-    ULONG FileInformationClass;      // SET_INFORMATION 전용
-    ULONG NeedsResume;               // 덤프 후 재개 여부
-    ULONG SequenceNumber;            // 순서 보장용 시퀀스
+    ULONG SuspendedPid;          // PID of the suspect process
+    WCHAR ProcessName[64];       // image name (from PsGetProcessImageFileName)
+    WCHAR CanaryFilePath[128];   // volume-relative path to the canary file
+    WCHAR VolumeDosName[8];      // DOS volume prefix, e.g. "C:"
+    LARGE_INTEGER DetectionTime; // system time at detection
+    ULONG IrpType;               // IRP_MJ_* major function code
+    ULONG FileInformationClass;  // FILE_INFORMATION_CLASS (SET_INFORMATION only)
+    ULONG NeedsResume;           // 1 = resume process after dump, 0 = keep suspended
+    ULONG SequenceNumber;        // monotonically increasing event counter
 
 } CANARY_EVENT, *PCANARY_EVENT;
 
-// 순환 큐 기반 공유 메모리 구조체
+// Shared memory layout: header followed by a fixed-size event ring.
 typedef struct _CANARY_SHARED_QUEUE
 {
-    // 동기화 플래그
-    volatile LONG WritePos;          // 커널이 쓸 다음 위치
-    volatile LONG ReadPos;           // 유저모드가 읽을 다음 위치
-    volatile LONG EventFlag;         // 이벤트 시그널
+    volatile LONG WritePos;  // producer index (kernel, atomic increment)
+    volatile LONG ReadPos;   // consumer index (usermode)
+    volatile LONG EventFlag; // set by kernel to signal pending events
 
-    // 통계
-    ULONG TotalDetections;           // 전체 탐지 횟수
-    ULONG OverflowCount;             // 큐 오버플로우 횟수
-    ULONG LastError;                 // 마지막 오류
+    ULONG TotalDetections; // cumulative events enqueued
+    ULONG OverflowCount;   // events dropped due to queue saturation
+    ULONG LastError;       // last internal error code
 
-    // 순환 큐 배열
     CANARY_EVENT Events[CANARY_QUEUE_SIZE];
 
 } CANARY_SHARED_QUEUE, *PCANARY_SHARED_QUEUE;
 
-// 하위 호환성 별칭
+// Backward-compatibility aliases used across both components.
 typedef CANARY_SHARED_QUEUE CANARY_SHARED_DATA;
 typedef PCANARY_SHARED_QUEUE PCANARY_SHARED_DATA;

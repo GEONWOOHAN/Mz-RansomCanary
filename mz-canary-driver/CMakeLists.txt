@@ -1,4 +1,5 @@
-cmake_minimum_required(VERSION 3.26)
+cmake_minimum_required(VERSION 3.20)
+
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED True)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -8,20 +9,16 @@ project(
     canary-driver
     LANGUAGES CXX
     VERSION 0.1.0
-    DESCRIPTION "canary-driver"
+    DESCRIPTION "Canary-file-based ransomware detection via Windows minifilter"
     HOMEPAGE_URL https://github.com/calladoum-elastic/canary-driver
 )
 
 set(PROJECT_AUTHOR "Christophe Alladoum")
-set(PROJECT_LICENSE MIT)
+set(PROJECT_LICENSE "Elastic License 2.0")
 
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_LIST_DIR}/cmake")
 
-set(CXX_STANDARD 20)
-
 set_property(GLOBAL PROPERTY USE_FOLDERS ON)
-
-option(DEBUG "Enable Debug" ON)
 
 message(STATUS "Locating Windows Driver Kit")
 find_package(WDK REQUIRED)

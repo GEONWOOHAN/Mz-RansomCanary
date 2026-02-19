@@ -1,17 +1,24 @@
 #pragma once
 
+//
+// MinifilterDriver.hpp
+// Kernel-mode minifilter driver for canary-file-based ransomware detection.
+//
+
 #include <dontuse.h>
 #include <fltKernel.h>
 
-#include "../Common/Constants.hpp"
-#include "../Common/Utils.hpp"
-#include "../Common/SharedMemory.hpp"
+#include "Constants.hpp"
+#include "Utils.hpp"
+#include "SharedMemory.hpp"
 
 #define DRIVER_CONTEXT_TAG 'CaDr'
 #define DRIVER_TAG DRIVER_CONTEXT_TAG
 
 
 EXTERN_C_START
+
+// Undocumented NT kernel APIs used for process inspection and suspension.
 
 NTKERNELAPI
 NTSTATUS
@@ -21,7 +28,6 @@ ZwQueryInformationProcess(
     _Out_ PVOID ProcessInformation,
     _In_ ULONG ProcessInformationLength,
     _Out_opt_ PULONG ReturnLength);
-
 
 NTKERNELAPI
 NTSTATUS
@@ -34,7 +40,6 @@ MmCopyVirtualMemory(
     SIZE_T BufferSize,
     KPROCESSOR_MODE PreviousMode,
     PSIZE_T ReturnSize);
-
 
 NTKERNELAPI
 NTSTATUS
@@ -63,21 +68,14 @@ MinifilterDriverInstanceSetup(
     _In_ DEVICE_TYPE VolumeDeviceType,
     _In_ FLT_FILESYSTEM_TYPE VolumeFilesystemType);
 
-FLT_PREOP_CALLBACK_STATUS
-MinifilterDriverPreReadOperation(
-    _Inout_ PFLT_CALLBACK_DATA Data,
-    _In_ PCFLT_RELATED_OBJECTS FltObjects,
-    _Flt_CompletionContext_Outptr_ PVOID* CompletionContext);
-
-FLT_PREOP_CALLBACK_STATUS
-MinifilterDriverDefaultCallback(
-    _Inout_ PFLT_CALLBACK_DATA Data,
-    _In_ PCFLT_RELATED_OBJECTS FltObjects,
-    _Flt_CompletionContext_Outptr_ PVOID* CompletionContext);
-
 EXTERN_C_END
 
 
+//
+// GlobalContext holds all driver state. Allocated from NonPagedPoolNx
+// via custom new/delete; a single instance is created at DriverEntry
+// and destroyed during unload.
+//
 struct GlobalContext
 {
     Utils::KQueuedSpinLock ContextLock;
@@ -88,37 +86,17 @@ struct GlobalContext
     PFLT_PORT CommunicationServerPort {nullptr};
     PFLT_PORT CommunicationClientPorts[1] = {0};
 
-    // Related Shared Memory
-    PVOID SharedMemoryKernelVa;       // Kernel Virtual Address
-    HANDLE SharedMemorySectionHandle; // Section Handle
-    PCANARY_SHARED_DATA SharedData;   // Shared Data Pointer
-    KSPIN_LOCK SharedMemoryLock;      // 공유 메모리 동시 접근 방지용 Spinlock
+    // Shared memory region mapped into system address space for kernel-usermode event queue.
+    PVOID SharedMemoryKernelVa;
+    HANDLE SharedMemorySectionHandle;
+    PCANARY_SHARED_DATA SharedData;
+    KSPIN_LOCK SharedMemoryLock;
 
     PVOID SectionVa{nullptr};
     PDEVICE_OBJECT DeviceObject {nullptr};
     volatile LONG IsUnloading;
 
-
-    const FLT_OPERATION_REGISTRATION Callbacks[2] = {
-        {IRP_MJ_READ, 0, MinifilterDriverPreReadOperation}, // 파일 읽기 감지
-        {IRP_MJ_OPERATION_END}};
-
-    const FLT_REGISTRATION FilterRegistrationTable = {
-        sizeof(FLT_REGISTRATION),      //  Size
-        FLT_REGISTRATION_VERSION,      //  Version
-        0,                             //  Flags
-        nullptr,                       //  Context
-        Callbacks,                     //  Operation callbacks
-        MinifilterDriverUnload,        //  MiniFilterUnload
-        MinifilterDriverInstanceSetup, //  InstanceSetup
-        nullptr,                       //  InstanceQueryTeardown
-        nullptr,                       //  InstanceTeardownStart
-        nullptr,                       //  InstanceTeardownComplete
-        nullptr,                       //  GenerateFileName
-        nullptr,                       //  GenerateDestinationFileName
-        nullptr                        //  NormalizeNameComponent
-    };
-
+    // Release all resources in the correct teardown order.
     void
     Cleanup()
     {

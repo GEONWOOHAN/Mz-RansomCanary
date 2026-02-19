@@ -7,9 +7,11 @@ wdk_add_library(${PROJECT_NAME}
     KMDF
     1.15
 
-    ../Common/Log.cpp
-    ../Common/Log.hpp
-    ../Common/Utils.hpp
+    Log.cpp
+    Log.hpp
+    Utils.hpp
 )
 
-target_include_directories(${PROJECT_NAME} INTERFACE ../Common)
+# KERNEL_MODE required by SharedMemory.hpp include guard.
+target_compile_definitions(${PROJECT_NAME} PUBLIC KERNEL_MODE=1)
+target_include_directories(${PROJECT_NAME} INTERFACE ${CMAKE_CURRENT_SOURCE_DIR})

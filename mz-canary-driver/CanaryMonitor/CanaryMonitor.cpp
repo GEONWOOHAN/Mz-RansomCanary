@@ -1,3 +1,15 @@
+/*
+ * CanaryMonitor.cpp
+ *
+ * Usermode companion for the canary minifilter driver.
+ * Extracts and loads the driver, then consumes detection events from the
+ * shared memory queue. On detection, the suspect process is suspended,
+ * canary file content is optionally verified, a full memory dump is written,
+ * and the process is either resumed or kept suspended depending on the IRP type.
+ *
+ * Based on canary-driver by Christophe Alladoum (Elastic).
+ */
+
 // clang-format off
 #include "Common.hpp"
 #include <minidumpapiset.h>
@@ -39,7 +51,10 @@ extern "C"
 #define perror(x) err(L"%s failed with Status=0x%lx", x, ::GetLastError())
 
 static int dumpSerial = 1;
-static ULONG g_CanaryMonitorPid = 0; // 현재 실행 중인 CanaryMonitor 프로세스의 PID
+static ULONG g_CanaryMonitorPid = 0;
+
+
+// ---- Global driver context ----
 
 struct GlobalContext
 {
@@ -52,191 +67,99 @@ struct GlobalContext
     wil::unique_handle hActivityEvent {::CreateEventW(nullptr, true, false, nullptr)};
     wil::unique_handle hShutdownEvent {::CreateEventW(nullptr, true, false, nullptr)};
     wil::unique_handle hPort;
-    //Shared Memory
     wil::unique_handle hSharedSection;
     PCANARY_SHARED_DATA pSharedData {nullptr};
 
     GlobalContext() = default;
-
     ~GlobalContext();
 
 } Context;
 
-class IrpCounterManager {
-    private:
-        std::map<ULONG, std::pair<int,int>> IrpCounts;
-        enum {MAX_COUNT = 2};
-    public:
-        IrpCounterManager() = default;
-        ~IrpCounterManager() = default;
 
-        bool ShouldProcessIrp(ULONG pid, ULONG irpType)
-        {
-            if (irpType == 0x00) { //IRP_MJ_CREATE
-                auto& counts = IrpCounts[pid];
-                counts.first++;
-                if (counts.first > MAX_COUNT) {
-                  //warn(L"Process %lu: CREATE IRP #%d - skipping dump (limit=%d)", pid, counts.first, MAX_COUNT);
-                  return false;
-                }
-              //ok(L"Process %lu: CREATE IRP #%d (allowed)", pid, counts.first);
-              return true;
-            }
-            else if (irpType == 0x03) { // IRP_MJ_READ
-                auto& counts = IrpCounts[pid];
-                counts.second++;
+// ---- Per-process IRP rate limiter ----
+// CREATE and READ events are rate-limited to MAX_COUNT dumps per PID to
+// prevent dump flooding from benign applications with repeated file access.
+// WRITE, CLEANUP, and SET_INFORMATION events are always processed.
 
-                if (counts.second > MAX_COUNT)
-                {
-                    //warn(L"Process %lu: READ IRP #%d - skipping dump (limit=%d)",pid, counts.second, MAX_COUNT);
-                    return false;
-                }
-                //ok(L"Process %lu: READ IRP #%d (allowed)", pid, counts.second);
-                return true;
-            }
-            // WRITE, CLEANUP, SET_INFORMATION은 항상 덤프 (2회 제한 없음)
-            return true;
-        }
+class IrpCounterManager
+{
+    static constexpr int MAX_COUNT = 2;
+    std::map<ULONG, std::pair<int,int>> IrpCounts; // pid -> <createCount, readCount>
 
-        void ResetProcessCount(ULONG pid)
-        {
-            auto it = IrpCounts.find(pid);
-            if (it != IrpCounts.end()) {
-                IrpCounts.erase(it);
-                //ok(L"Process %lu: IRP counts reset", pid);
-            }
-        }
+public:
+    bool ShouldProcessIrp(ULONG pid, ULONG irpType)
+    {
+        if ( irpType == 0x00 )
+            return ++IrpCounts[pid].first <= MAX_COUNT;
+        if ( irpType == 0x03 )
+            return ++IrpCounts[pid].second <= MAX_COUNT;
+        return true;
+    }
 
-        void ResetAllCounts()
-        {
-            IrpCounts.clear();
-            //ok(L"ALL IRP counts cleared");
-        }
-
-        /*
-        //현재 Count 출력(Debug용)
-        void PrintCounts()
-        {
-            if(IrpCounts.empty())
-            {
-                dbg(L"No IRP counts tracked");
-                return;
-            }
-            for (auto it = IrpCounts.begin(); it != IrpCounts.end(); ++it)
-            {
-                dbg(L"PID %lu: CREATE=%d, READ=%d", it->first, it->second.first, it->second.second);
-            }
-        }
-        */
+    void ResetProcessCount(ULONG pid) { IrpCounts.erase(pid); }
+    void ResetAllCounts()             { IrpCounts.clear(); }
 };
-
 
 IrpCounterManager g_IrpCounter;
 
-// 이미 suspend된 프로세스 추적 (중복 suspend 방지)
-class SuspendedProcessTracker {
-private:
+
+// ---- Process liveness and tracking helpers ----
+
+static bool IsProcessAlive(ULONG pid)
+{
+    HANDLE h = ::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if ( !h ) return false;
+    ::CloseHandle(h);
+    return true;
+}
+
+
+// Tracks PIDs that have already been suspended to prevent double-suspension.
+class SuspendedProcessTracker
+{
     std::set<ULONG> suspendedPids;
 public:
-    SuspendedProcessTracker() = default;
-    ~SuspendedProcessTracker() = default;
-
-    bool IsAlreadySuspended(ULONG pid)
-    {
-        return suspendedPids.find(pid) != suspendedPids.end();
-    }
-
-    void MarkAsSuspended(ULONG pid)
-    {
-        suspendedPids.insert(pid);
-        //ok(L"Process %lu marked as SUSPENDED", pid);
-    }
+    bool IsAlreadySuspended(ULONG pid) { return suspendedPids.count(pid) > 0; }
+    void MarkAsSuspended(ULONG pid)    { suspendedPids.insert(pid); }
 
     void MarkAsResumed(ULONG pid)
     {
-        auto it = suspendedPids.find(pid);
-        if (it != suspendedPids.end())
-        {
-            suspendedPids.erase(it);
-            //ok(L"Process %lu marked as RESUMED (removed from tracking)", pid);
-        }
+        suspendedPids.erase(pid);
     }
 
     void RemoveIfInvalid(ULONG pid)
     {
-        // 프로세스가 종료되었으면 추적 중단
-        HANDLE hProc = ::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-        if (!hProc)
-        {
+        if ( !IsProcessAlive(pid) )
             suspendedPids.erase(pid);
-            //dbg(L"Process %lu no longer exists - removed from tracking", pid);
-        }
-        else
-        {
-            ::CloseHandle(hProc);
-        }
     }
 
-    void Clear()
-    {
-        suspendedPids.clear();
-        //ok(L"All suspended process tracking cleared");
-    }
-
-    /*
-    void PrintTracked()
-    {
-        if (suspendedPids.empty())
-        {
-            //dbg(L"No suspended processes tracked");
-            return;
-        }
-        //dbg(L"Currently suspended PIDs:");
-        for (ULONG pid : suspendedPids)
-        {
-            //dbg(L"  - PID %lu", pid);
-        }
-    }
-    */
+    void Clear() { suspendedPids.clear(); }
 };
 
 SuspendedProcessTracker g_SuspendTracker;
 
-// 서명 검증 통과한 프로세스 추적 (로그 출력 방지)
-class TrustedProcessTracker {
-private:
-    std::set<ULONG> trustedPids;
-    std::map<ULONG, std::wstring> trustedImagePaths; // PID -> 이미지 경로 매핑
-public:
-    TrustedProcessTracker() = default;
-    ~TrustedProcessTracker() = default;
 
-    bool IsTrusted(ULONG pid)
-    {
-        return trustedPids.find(pid) != trustedPids.end();
-    }
+// Tracks PIDs whose digital signature or SHA-256 hash passed verification.
+class TrustedProcessTracker
+{
+    std::set<ULONG> trustedPids;
+    std::map<ULONG, std::wstring> trustedImagePaths;
+public:
+    bool IsTrusted(ULONG pid) { return trustedPids.count(pid) > 0; }
 
     void MarkAsTrusted(ULONG pid, const std::wstring& imagePath = L"")
     {
         trustedPids.insert(pid);
-        if (!imagePath.empty())
-        {
+        if ( !imagePath.empty() )
             trustedImagePaths[pid] = imagePath;
-        }
     }
 
     void RemoveIfInvalid(ULONG pid)
     {
-        // 프로세스가 종료되었으면 추적 중단
-        HANDLE hProc = ::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-        if (!hProc)
+        if ( !IsProcessAlive(pid) )
         {
             trustedPids.erase(pid);
             trustedImagePaths.erase(pid);
-        }
-        else
-        {
-            ::CloseHandle(hProc);
         }
     }
 
@@ -249,24 +172,28 @@ public:
 
 TrustedProcessTracker g_TrustedTracker;
 
+
+// ---- Process image path and digital signature verification ----
+
 bool GetProcessImagePath(HANDLE hProcess, std::wstring& outPath)
 {
     DWORD bufferSize = 0;
-    if (!QueryFullProcessImageNameW(hProcess, 0, nullptr, &bufferSize))
+    if ( !QueryFullProcessImageNameW(hProcess, 0, nullptr, &bufferSize) )
     {
         DWORD errCode = GetLastError();
-        if (errCode != ERROR_INSUFFICIENT_BUFFER)
+        if ( errCode != ERROR_INSUFFICIENT_BUFFER )
         {
-            err(L"[SIGNATURE] QueryFullProcessImageName(size) failed - PID=%lu (Error=0x%lx)", GetProcessId(hProcess), errCode);
+            err(L"[SIGNATURE] QueryFullProcessImageName(size) failed - PID=%lu (Error=0x%lx)",
+                GetProcessId(hProcess), errCode);
             return false;
         }
     }
 
     std::wstring path(bufferSize ? bufferSize : MAX_PATH, L'\0');
-    while (true)
+    while ( true )
     {
         DWORD size = static_cast<DWORD>(path.size());
-        if (QueryFullProcessImageNameW(hProcess, 0, path.data(), &size))
+        if ( QueryFullProcessImageNameW(hProcess, 0, path.data(), &size) )
         {
             path.resize(size);
             outPath = std::move(path);
@@ -274,320 +201,258 @@ bool GetProcessImagePath(HANDLE hProcess, std::wstring& outPath)
         }
 
         DWORD lastError = GetLastError();
-        if (lastError == ERROR_INSUFFICIENT_BUFFER)
+        if ( lastError == ERROR_INSUFFICIENT_BUFFER )
         {
             path.resize(path.size() * 2);
             continue;
         }
 
-        err(L"[SIGNATURE] QueryFullProcessImageName failed - PID=%lu (Error=0x%lx)", GetProcessId(hProcess), lastError);
+        err(L"[SIGNATURE] QueryFullProcessImageName failed - PID=%lu (Error=0x%lx)",
+            GetProcessId(hProcess), lastError);
         return false;
     }
 }
 
+// Two-phase signature verification: embedded Authenticode first, then catalog.
 bool VerifyFileSignature(const std::wstring& filePath, std::wstring* outReason)
 {
-    if (outReason)
-    {
+    if ( outReason )
         outReason->clear();
-    }
 
-    // 1. 먼저 embedded signature 검증
     WINTRUST_FILE_INFO fileInfo {};
-    fileInfo.cbStruct = sizeof(fileInfo);
-    fileInfo.pcwszFilePath = filePath.c_str();
+    fileInfo.cbStruct       = sizeof(fileInfo);
+    fileInfo.pcwszFilePath  = filePath.c_str();
 
     WINTRUST_DATA trustData {};
-    trustData.cbStruct = sizeof(trustData);
-    trustData.dwUIChoice = WTD_UI_NONE;
+    trustData.cbStruct            = sizeof(trustData);
+    trustData.dwUIChoice          = WTD_UI_NONE;
     trustData.fdwRevocationChecks = WTD_REVOKE_NONE;
-    trustData.dwUnionChoice = WTD_CHOICE_FILE;
-    trustData.pFile = &fileInfo;
-    trustData.dwStateAction = WTD_STATEACTION_VERIFY;
-    trustData.dwProvFlags = WTD_REVOCATION_CHECK_NONE;
+    trustData.dwUnionChoice       = WTD_CHOICE_FILE;
+    trustData.pFile               = &fileInfo;
+    trustData.dwStateAction       = WTD_STATEACTION_VERIFY;
+    trustData.dwProvFlags         = WTD_REVOCATION_CHECK_NONE;
 
     GUID policyGUID = WINTRUST_ACTION_GENERIC_VERIFY_V2;
     LONG status = WinVerifyTrust(nullptr, &policyGUID, &trustData);
 
-    if (trustData.hWVTStateData)
+    if ( trustData.hWVTStateData )
     {
         trustData.dwStateAction = WTD_STATEACTION_CLOSE;
         WinVerifyTrust(nullptr, &policyGUID, &trustData);
     }
 
-    if (status == ERROR_SUCCESS)
-    {
-        return true;  // Embedded signature 검증 성공
-    }
+    if ( status == ERROR_SUCCESS )
+        return true;
 
-    // 2. Embedded signature가 없거나 실패한 경우, 카탈로그 서명 검증 시도
-    if (status == TRUST_E_NOSIGNATURE || status == TRUST_E_SUBJECT_NOT_TRUSTED)
+    // Phase 2: catalog signature (common for Windows system binaries).
+    if ( status == TRUST_E_NOSIGNATURE || status == TRUST_E_SUBJECT_NOT_TRUSTED )
     {
-        // 카탈로그 서명 검증
         WINTRUST_CATALOG_INFO catalogInfo {};
-        catalogInfo.cbStruct = sizeof(catalogInfo);
-        catalogInfo.pcwszCatalogFilePath = nullptr;  // 자동으로 카탈로그 찾기
-        catalogInfo.pcwszMemberFilePath = filePath.c_str();
-        catalogInfo.pcwszMemberTag = nullptr;
+        catalogInfo.cbStruct             = sizeof(catalogInfo);
+        catalogInfo.pcwszMemberFilePath  = filePath.c_str();
 
         WINTRUST_DATA catalogTrustData {};
-        catalogTrustData.cbStruct = sizeof(catalogTrustData);
-        catalogTrustData.dwUIChoice = WTD_UI_NONE;
+        catalogTrustData.cbStruct            = sizeof(catalogTrustData);
+        catalogTrustData.dwUIChoice          = WTD_UI_NONE;
         catalogTrustData.fdwRevocationChecks = WTD_REVOKE_NONE;
-        catalogTrustData.dwUnionChoice = WTD_CHOICE_CATALOG;
-        catalogTrustData.pCatalog = &catalogInfo;
-        catalogTrustData.dwStateAction = WTD_STATEACTION_VERIFY;
-        catalogTrustData.dwProvFlags = WTD_REVOCATION_CHECK_NONE;
+        catalogTrustData.dwUnionChoice       = WTD_CHOICE_CATALOG;
+        catalogTrustData.pCatalog            = &catalogInfo;
+        catalogTrustData.dwStateAction       = WTD_STATEACTION_VERIFY;
+        catalogTrustData.dwProvFlags         = WTD_REVOCATION_CHECK_NONE;
 
         LONG catalogStatus = WinVerifyTrust(nullptr, &policyGUID, &catalogTrustData);
 
-        if (catalogTrustData.hWVTStateData)
+        if ( catalogTrustData.hWVTStateData )
         {
             catalogTrustData.dwStateAction = WTD_STATEACTION_CLOSE;
             WinVerifyTrust(nullptr, &policyGUID, &catalogTrustData);
         }
 
-        if (catalogStatus == ERROR_SUCCESS)
-        {
-            return true;  // 카탈로그 서명 검증 성공
-        }
+        if ( catalogStatus == ERROR_SUCCESS )
+            return true;
 
-        // 둘 다 실패한 경우
-        if (status == TRUST_E_NOSIGNATURE && catalogStatus == TRUST_E_NOSIGNATURE)
+        if ( outReason )
         {
-            if (outReason)
-            {
+            if ( status == TRUST_E_NOSIGNATURE && catalogStatus == TRUST_E_NOSIGNATURE )
                 *outReason = L"No digital signature (embedded or catalog)";
-            }
-            return false;
-        }
-
-        if (outReason)
-        {
-            *outReason = std::format(L"Signature verification failed (embedded: 0x%08lx, catalog: 0x%08lx)", status, catalogStatus);
+            else
+                *outReason = std::format(L"Signature verification failed (embedded: 0x{:08x}, catalog: 0x{:08x})",
+                                         status, catalogStatus);
         }
         return false;
     }
 
-    if (outReason)
-    {
-        *outReason = std::format(L"WinVerifyTrust failed (0x%08lx)", status);
-    }
+    if ( outReason )
+        *outReason = std::format(L"WinVerifyTrust failed (0x{:08x})", status);
     return false;
 }
 
-bool PerformPreSuspendSignatureCheck(HANDLE hProcess, ULONG pid, const wchar_t* processName, std::wstring* outImagePath = nullptr)
-{
-    const wchar_t* displayName = (processName && *processName) ? processName : L"<unknown>";
 
-    std::wstring imagePath;
-    if (!GetProcessImagePath(hProcess, imagePath))
-    {
-        // 로그 출력 제거 (호출자에서 통합 출력)
-        if ( outImagePath )
-        {
-            outImagePath->clear();
-        }
-        return false;
-    }
-
-    if ( outImagePath )
-    {
-        *outImagePath = imagePath;
-    }
-
-    std::wstring failureReason;
-    bool isValid = VerifyFileSignature(imagePath, &failureReason);
-    // 로그 출력 제거 (호출자에서 통합 출력)
-    return isValid;
-}
+// ---- SHA-256 hash whitelist ----
 
 namespace
 {
-// 기본 하드코딩된 해시 (fallback)
+
+// Default whitelist entries are stored in uppercase to match ComputeFileSha256 output.
 const std::unordered_set<std::wstring> kDefaultProcessHashWhitelist = {
-    L"2066651bcba4ba23b79b45c813994fe7e7b71a29e0f50915a9d0681bce4d4a50",  // explorer.exe
-    L"3a39b900e3bfbf384acd13f0fc2329fa8d42b61e993d8ed5adf3a1428005d26",  // svchost.exe
-    L"7acd545afee1c8c9210b4bb6aa73d93b35d6aad2e330ec94bbcd2732dc8008c0",  // msmpeng.exe
-    L"6ee45d09b7b6c6de09b8cd68d83bc80ba442b5533894113ba543ecf7301cc0a5",  // SearchIndexer.exe
-    L"9861576c544d24fb3f90e9a1e4b1aac06fedd6111f8b8d0f10db49628dfbf511",  // SearchProtocolHost.exe
-    L"56b59a0d0dcbbba888b310570e6dceeddf6bbdd89e5814cc67b8904502e1cbf0",  // hxd.exe
+    L"2066651BCBA4BA23B79B45C813994FE7E7B71A29E0F50915A9D0681BCE4D4A50",  // explorer.exe
+    L"3A39B900E3BFBF384ACD13F0FC2329FA8D42B61E993D8ED5ADF3A1428005D260",  // svchost.exe
+    L"7ACD545AFEE1C8C9210B4BB6AA73D93B35D6AAD2E330EC94BBCD2732DC8008C0",  // MsMpEng.exe
+    L"6EE45D09B7B6C6DE09B8CD68D83BC80BA442B5533894113BA543ECF7301CC0A5",  // SearchIndexer.exe
+    L"9861576C544D24FB3F90E9A1E4B1AAC06FEDD6111F8B8D0F10DB49628DFBF511",  // SearchProtocolHost.exe
+    L"56B59A0D0DCBBBA888B310570E6DCEEDDF6BBDD89E5814CC67B8904502E1CBF0",  // hxd.exe
 };
 
-// 런타임에 로드된 해시 화이트리스트 (전역 변수)
 std::unordered_set<std::wstring> g_ProcessHashWhitelist;
 
-// JSON 파일에서 해시 화이트리스트 로드
+// Parse a JSON hash whitelist file in the format:
+//   {"hash_whitelist": [{"name": "...", "sha256": "<hex64>"}, ...]}
+// Falls back to a plain string array format if no "sha256" key is found.
 bool LoadHashWhitelistFromFile(const std::wstring& configPath, std::unordered_set<std::wstring>& hashSet)
 {
     wil::unique_handle hFile(::CreateFileW(
-        configPath.c_str(),
-        GENERIC_READ,
-        FILE_SHARE_READ,
-        nullptr,
-        OPEN_EXISTING,
-        FILE_ATTRIBUTE_NORMAL,
-        nullptr));
-    
-    if (!hFile)
-    {
-        // 파일이 없으면 기본값 사용 (에러 아님)
+        configPath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+
+    if ( !hFile )
         return false;
-    }
-    
-    // 파일 크기 확인
+
     LARGE_INTEGER fileSize;
-    if (!::GetFileSizeEx(hFile.get(), &fileSize) || fileSize.QuadPart == 0)
-    {
+    if ( !::GetFileSizeEx(hFile.get(), &fileSize) || fileSize.QuadPart == 0 )
         return false;
-    }
-    
-    if (fileSize.QuadPart > 1024 * 1024) // 1MB 제한
+
+    if ( fileSize.QuadPart > 1024 * 1024 )
     {
         warn(L"[CONFIG] Config file too large: %s", configPath.c_str());
         return false;
     }
-    
-    // 파일 내용 읽기
+
     std::vector<char> buffer(static_cast<size_t>(fileSize.QuadPart) + 1);
     DWORD bytesRead = 0;
-    if (!::ReadFile(hFile.get(), buffer.data(), static_cast<DWORD>(fileSize.QuadPart), &bytesRead, nullptr))
-    {
+    if ( !::ReadFile(hFile.get(), buffer.data(), static_cast<DWORD>(fileSize.QuadPart), &bytesRead, nullptr) )
         return false;
-    }
     buffer[bytesRead] = '\0';
-    
-    // UTF-8/ANSI를 UTF-16으로 변환
-    int size_needed = MultiByteToWideChar(CP_UTF8, 0, buffer.data(), -1, NULL, 0);
-    if (size_needed <= 0)
+
+    int sizeNeeded = MultiByteToWideChar(CP_UTF8, 0, buffer.data(), -1, NULL, 0);
+    if ( sizeNeeded <= 0 )
     {
-        // UTF-8 실패 시 ANSI로 시도
-        size_needed = MultiByteToWideChar(CP_ACP, 0, buffer.data(), -1, NULL, 0);
-        if (size_needed <= 0)
-        {
+        sizeNeeded = MultiByteToWideChar(CP_ACP, 0, buffer.data(), -1, NULL, 0);
+        if ( sizeNeeded <= 0 )
             return false;
-        }
     }
-    
-    std::wstring wcontent(size_needed, 0);
-    MultiByteToWideChar(CP_UTF8, 0, buffer.data(), -1, &wcontent[0], size_needed);
-    wcontent.pop_back(); // null terminator 제거
-    
-    // 간단한 JSON 파싱: "hash_whitelist": ["hash1", "hash2", ...] 형식
+
+    std::wstring wcontent(sizeNeeded, 0);
+    MultiByteToWideChar(CP_UTF8, 0, buffer.data(), -1, &wcontent[0], sizeNeeded);
+    wcontent.pop_back();
+
     size_t startPos = wcontent.find(L"\"hash_whitelist\"");
-    if (startPos == std::wstring::npos)
-    {
-        return false;
-    }
-    
+    if ( startPos == std::wstring::npos ) return false;
     startPos = wcontent.find(L'[', startPos);
-    if (startPos == std::wstring::npos)
-    {
-        return false;
-    }
-    
+    if ( startPos == std::wstring::npos ) return false;
     size_t endPos = wcontent.find(L']', startPos);
-    if (endPos == std::wstring::npos)
-    {
-        return false;
-    }
-    
-    // 배열 내용 추출
+    if ( endPos == std::wstring::npos ) return false;
+
     std::wstring arrayContent = wcontent.substr(startPos + 1, endPos - startPos - 1);
-    
-    // 각 해시 추출 (간단한 파싱)
+
+    const std::wstring sha256Key = L"\"sha256\"";
     size_t pos = 0;
-    while (pos < arrayContent.length())
+
+    while ( pos < arrayContent.length() )
     {
-        // 따옴표 찾기
-        size_t quoteStart = arrayContent.find(L'\"', pos);
-        if (quoteStart == std::wstring::npos)
+        size_t keyPos = arrayContent.find(sha256Key, pos);
+        if ( keyPos != std::wstring::npos )
         {
-            break;
+            size_t colonPos = arrayContent.find(L':', keyPos + sha256Key.length());
+            if ( colonPos == std::wstring::npos ) break;
+
+            size_t q1 = arrayContent.find(L'\"', colonPos + 1);
+            if ( q1 == std::wstring::npos ) break;
+            size_t q2 = arrayContent.find(L'\"', q1 + 1);
+            if ( q2 == std::wstring::npos ) break;
+
+            std::wstring hash = arrayContent.substr(q1 + 1, q2 - q1 - 1);
+            hash.erase(0, hash.find_first_not_of(L" \t\n\r"));
+            hash.erase(hash.find_last_not_of(L" \t\n\r") + 1);
+
+            if ( hash.length() == 64 )
+            {
+                std::transform(hash.begin(), hash.end(), hash.begin(), ::towupper);
+                hashSet.insert(hash);
+            }
+            pos = q2 + 1;
         }
-        
-        size_t quoteEnd = arrayContent.find(L'\"', quoteStart + 1);
-        if (quoteEnd == std::wstring::npos)
+        else
         {
-            break;
+            // Fallback: plain string array ["hex1", "hex2", ...]
+            size_t q1 = arrayContent.find(L'\"', pos);
+            if ( q1 == std::wstring::npos ) break;
+            size_t q2 = arrayContent.find(L'\"', q1 + 1);
+            if ( q2 == std::wstring::npos ) break;
+
+            std::wstring hash = arrayContent.substr(q1 + 1, q2 - q1 - 1);
+            hash.erase(0, hash.find_first_not_of(L" \t\n\r"));
+            hash.erase(hash.find_last_not_of(L" \t\n\r") + 1);
+
+            if ( hash.length() == 64 )
+            {
+                std::transform(hash.begin(), hash.end(), hash.begin(), ::towupper);
+                hashSet.insert(hash);
+            }
+            pos = q2 + 1;
         }
-        
-        // 해시 추출
-        std::wstring hash = arrayContent.substr(quoteStart + 1, quoteEnd - quoteStart - 1);
-        
-        // 공백 제거 및 유효성 검사 (SHA-256은 64자 hex)
-        hash.erase(0, hash.find_first_not_of(L" \t\n\r"));
-        hash.erase(hash.find_last_not_of(L" \t\n\r") + 1);
-        
-        if (hash.length() == 64)
-        {
-            // 대문자로 변환
-            std::transform(hash.begin(), hash.end(), hash.begin(), ::towupper);
-            hashSet.insert(hash);
-        }
-        
-        pos = quoteEnd + 1;
     }
-    
+
     return !hashSet.empty();
 }
 
-// 해시 화이트리스트 초기화
 void InitializeHashWhitelist()
 {
-    // 기본 해시 복사
     g_ProcessHashWhitelist = kDefaultProcessHashWhitelist;
-    
-    // 설정 파일 경로 (실행 파일과 같은 디렉토리)
+
     wchar_t exePath[MAX_PATH];
-    if (GetModuleFileNameW(nullptr, exePath, MAX_PATH) == 0)
+    if ( GetModuleFileNameW(nullptr, exePath, MAX_PATH) == 0 )
     {
         warn(L"[CONFIG] Failed to get executable path");
         return;
     }
-    
-    std::filesystem::path exeDir = std::filesystem::path(exePath).parent_path();
-    std::filesystem::path configPath = exeDir / L"hash_whitelist.json";
-    
-    // JSON 파일에서 추가 해시 로드
+
+    std::filesystem::path configPath = std::filesystem::path(exePath).parent_path() / L"hash_whitelist.json";
+
     std::unordered_set<std::wstring> fileHashes;
-    if (LoadHashWhitelistFromFile(configPath.wstring(), fileHashes))
+    if ( LoadHashWhitelistFromFile(configPath.wstring(), fileHashes) )
     {
-        // 파일에서 로드한 해시 병합
         g_ProcessHashWhitelist.insert(fileHashes.begin(), fileHashes.end());
-        ok(L"[CONFIG] Loaded %zu hashes from %s (total: %zu)", 
+        ok(L"[CONFIG] Loaded %zu hashes from %s (total: %zu)",
            fileHashes.size(), configPath.wstring().c_str(), g_ProcessHashWhitelist.size());
     }
     else
     {
-        // 파일이 없어도 기본값 사용하므로 경고만 출력
         dbg(L"[CONFIG] Using default hash whitelist (%zu hashes)", g_ProcessHashWhitelist.size());
     }
 }
 
 bool IsProcessHashWhitelisted(const std::wstring& hashHex)
 {
-    return g_ProcessHashWhitelist.find(hashHex) != g_ProcessHashWhitelist.end();
+    return g_ProcessHashWhitelist.count(hashHex) > 0;
 }
-}
+
+} // anonymous namespace
+
+
+// ---- SHA-256 hashing via BCrypt ----
 
 bool ComputeFileSha256(const std::wstring& filePath, std::wstring& outHexString)
 {
     outHexString.clear();
 
-    wil::unique_handle hFile {
-        ::CreateFileW(
-            filePath.c_str(),
-            GENERIC_READ,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            nullptr,
-            OPEN_EXISTING,
-            FILE_FLAG_SEQUENTIAL_SCAN,
-            nullptr)};
+    wil::unique_handle hFile {::CreateFileW(
+        filePath.c_str(), GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr)};
 
     if ( !hFile )
     {
-        warn(L"[HASH] Unable to open file for hashing: %s (Error=%lu)", filePath.c_str(), GetLastError());
+        warn(L"[HASH] Unable to open file: %s (Error=%lu)", filePath.c_str(), GetLastError());
         return false;
     }
 
@@ -595,38 +460,24 @@ bool ComputeFileSha256(const std::wstring& filePath, std::wstring& outHexString)
     NTSTATUS status = ::BCryptOpenAlgorithmProvider(&hAlg, BCRYPT_SHA256_ALGORITHM, nullptr, 0);
     if ( !NT_SUCCESS(status) )
     {
-        err(L"[HASH] BCryptOpenAlgorithmProvider failed (Status=0x%08X)", status);
+        err(L"[HASH] BCryptOpenAlgorithmProvider failed (0x%08X)", status);
         return false;
     }
 
-    DWORD objectLength = 0;
-    DWORD hashLength   = 0;
-    DWORD cbData       = 0;
+    DWORD objectLength = 0, hashLength = 0, cbData = 0;
 
-    status = ::BCryptGetProperty(
-        hAlg,
-        BCRYPT_OBJECT_LENGTH,
-        reinterpret_cast<PUCHAR>(&objectLength),
-        sizeof(objectLength),
-        &cbData,
-        0);
+    status = ::BCryptGetProperty(hAlg, BCRYPT_OBJECT_LENGTH,
+        reinterpret_cast<PUCHAR>(&objectLength), sizeof(objectLength), &cbData, 0);
     if ( !NT_SUCCESS(status) )
     {
-        err(L"[HASH] BCryptGetProperty(BCRYPT_OBJECT_LENGTH) failed (Status=0x%08X)", status);
         ::BCryptCloseAlgorithmProvider(hAlg, 0);
         return false;
     }
 
-    status = ::BCryptGetProperty(
-        hAlg,
-        BCRYPT_HASH_LENGTH,
-        reinterpret_cast<PUCHAR>(&hashLength),
-        sizeof(hashLength),
-        &cbData,
-        0);
+    status = ::BCryptGetProperty(hAlg, BCRYPT_HASH_LENGTH,
+        reinterpret_cast<PUCHAR>(&hashLength), sizeof(hashLength), &cbData, 0);
     if ( !NT_SUCCESS(status) )
     {
-        err(L"[HASH] BCryptGetProperty(BCRYPT_HASH_LENGTH) failed (Status=0x%08X)", status);
         ::BCryptCloseAlgorithmProvider(hAlg, 0);
         return false;
     }
@@ -635,52 +486,33 @@ bool ComputeFileSha256(const std::wstring& filePath, std::wstring& outHexString)
     std::vector<BYTE> hashBuffer(hashLength);
 
     BCRYPT_HASH_HANDLE hHash = nullptr;
-    status = ::BCryptCreateHash(
-        hAlg,
-        &hHash,
-        hashObject.data(),
-        static_cast<ULONG>(hashObject.size()),
-        nullptr,
-        0,
-        0);
-
+    status = ::BCryptCreateHash(hAlg, &hHash, hashObject.data(),
+        static_cast<ULONG>(hashObject.size()), nullptr, 0, 0);
     if ( !NT_SUCCESS(status) )
     {
-        err(L"[HASH] BCryptCreateHash failed (Status=0x%08X)", status);
         ::BCryptCloseAlgorithmProvider(hAlg, 0);
         return false;
     }
 
-    constexpr DWORD BUFFER_SIZE = 1 << 20; // 1 MB
-    std::vector<BYTE> buffer(BUFFER_SIZE);
+    constexpr DWORD READ_BUF = 1 << 20; // 1 MB chunks
+    std::vector<BYTE> readBuffer(READ_BUF);
     DWORD bytesRead = 0;
 
     while ( true )
     {
-        BOOL readResult = ::ReadFile(hFile.get(), buffer.data(), BUFFER_SIZE, &bytesRead, nullptr);
-        if ( !readResult )
+        BOOL readOk = ::ReadFile(hFile.get(), readBuffer.data(), READ_BUF, &bytesRead, nullptr);
+        if ( !readOk )
         {
-            DWORD errCode = GetLastError();
-            if ( errCode == ERROR_HANDLE_EOF )
-            {
-                break;
-            }
-
-            warn(L"[HASH] ReadFile failed while hashing (Error=%lu)", errCode);
+            if ( GetLastError() == ERROR_HANDLE_EOF ) break;
             ::BCryptDestroyHash(hHash);
             ::BCryptCloseAlgorithmProvider(hAlg, 0);
             return false;
         }
+        if ( bytesRead == 0 ) break;
 
-        if ( bytesRead == 0 )
-        {
-            break;
-        }
-
-        status = ::BCryptHashData(hHash, buffer.data(), bytesRead, 0);
+        status = ::BCryptHashData(hHash, readBuffer.data(), bytesRead, 0);
         if ( !NT_SUCCESS(status) )
         {
-            err(L"[HASH] BCryptHashData failed (Status=0x%08X)", status);
             ::BCryptDestroyHash(hHash);
             ::BCryptCloseAlgorithmProvider(hAlg, 0);
             return false;
@@ -692,595 +524,408 @@ bool ComputeFileSha256(const std::wstring& filePath, std::wstring& outHexString)
     ::BCryptCloseAlgorithmProvider(hAlg, 0);
 
     if ( !NT_SUCCESS(status) )
-    {
-        err(L"[HASH] BCryptFinishHash failed (Status=0x%08X)", status);
         return false;
-    }
 
     std::wostringstream oss;
     oss << std::uppercase << std::hex << std::setfill(L'0');
     for ( BYTE b : hashBuffer )
-    {
         oss << std::setw(2) << static_cast<int>(b);
-    }
     outHexString = oss.str();
     return true;
 }
 
+
+// ---- Process resume helper ----
+
 bool ResumeProcessIfNeeded(HANDLE hProcess, ULONG pid, ULONG needsResume)
 {
-    if (needsResume == 1)
+    if ( needsResume == 1 )
     {
-        NTSTATUS resumeStatus = NtResumeProcess(hProcess);
-        if(NT_SUCCESS(resumeStatus))
+        NTSTATUS st = NtResumeProcess(hProcess);
+        if ( NT_SUCCESS(st) )
         {
-            g_SuspendTracker.MarkAsResumed(pid);  // 추적에서 제거
+            g_SuspendTracker.MarkAsResumed(pid);
             ok(L"[RESUME] Success - PID=%lu", pid);
             return true;
         }
-        else
-        {
-           err(L"[RESUME] Failed (Status=0x%08X) - PID=%lu", resumeStatus, pid);
-           return false;
-        }
-    }
-    else
-    {
-        // 영구 suspend - 추적은 유지
-        warn(L"[RESUME] Skipped - keeping process suspended PID=%lu", pid);
+        err(L"[RESUME] Failed (Status=0x%08X) - PID=%lu", st, pid);
         return false;
     }
+
+    warn(L"[RESUME] Skipped - keeping process suspended PID=%lu (use taskkill /PID %lu /F to terminate)", pid, pid);
+    return false;
 }
 
-// NT 볼륨 상대 경로를 DOS 경로로 변환
-// 예: "\A\MZCOMPANY.DOC" → "C:\A\MZCOMPANY.DOC"
-std::wstring ConvertNtPathToDosPath(const std::wstring& ntPath)
+
+// ---- Canary file content verification ----
+// Constructs a DOS path from the kernel-provided NT path and VolumeDosName,
+// then reads up to 4 KB and checks that all bytes equal 0x41 ('A').
+// A mismatch indicates that the canary file has been encrypted.
+
+std::wstring ConvertNtPathToDosPath(const std::wstring& ntPath, const std::wstring& volumeDosName)
 {
-    if (ntPath.empty() || ntPath[0] != L'\\')
+    if ( ntPath.empty() || ntPath[0] != L'\\' )
+        return ntPath;
+
+    if ( !volumeDosName.empty() )
     {
-        //warn(L"[ConvertPath] Invalid NT path: '%s'", ntPath.c_str());
+        std::wstring dosPath = volumeDosName + ntPath;
+        DWORD attr = GetFileAttributesW(dosPath.c_str());
+        if ( attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY) )
+            return dosPath;
+    }
+
+    // Fallback: enumerate mounted drives rather than brute-forcing A-Z.
+    wchar_t driveStrings[256];
+    DWORD len = GetLogicalDriveStringsW(sizeof(driveStrings) / sizeof(wchar_t), driveStrings);
+    if ( len == 0 || len >= sizeof(driveStrings) / sizeof(wchar_t) )
+    {
+        for ( wchar_t drive = L'A'; drive <= L'Z'; drive++ )
+        {
+            std::wstring dosPath = std::wstring(1, drive) + L":" + ntPath;
+            DWORD attr = GetFileAttributesW(dosPath.c_str());
+            if ( attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY) )
+                return dosPath;
+        }
         return ntPath;
     }
 
-    // 모든 드라이브에서 파일 존재 확인
-    for (wchar_t drive = L'A'; drive <= L'Z'; drive++)
+    wchar_t* drive = driveStrings;
+    while ( *drive )
     {
-        std::wstring dosPath = std::wstring(1, drive) + L":" + ntPath;
-
+        std::wstring dosPath = std::wstring(drive, 2) + ntPath;
         DWORD attr = GetFileAttributesW(dosPath.c_str());
-        if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY))
-        {
-            //ok(L"[ConvertPath] Found file on drive %c: '%s'", drive, dosPath.c_str());
+        if ( attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY) )
             return dosPath;
-        }
+        drive += wcslen(drive) + 1;
     }
 
-    // 찾기 실패
-    //warn(L"[ConvertPath] File not found on any drive: '%s'", ntPath.c_str());
     return ntPath;
 }
 
-bool VerifyCanaryFile(const wchar_t* ntPath)
+bool VerifyCanaryFile(const wchar_t* ntPath, const wchar_t* volumeDosName)
 {
-    // NT 경로 → DOS 경로 변환
-    std::wstring dosPath = ConvertNtPathToDosPath(ntPath);
-
-    if (dosPath.empty() || dosPath == ntPath)
-    {
-        //err(L"[VerifyCanaryFile] Path conversion failed for: %s", ntPath);
-        return false;  // 변환 실패 = 변경된 것으로 간주
-    }
-
-    //ok(L"[VerifyCanaryFile] Opening file: %s", dosPath.c_str());
-
-    // 커널 FltReadFile과 유사하게 동작하도록: flush 후 읽기
-    HANDLE hFile = CreateFileW(
-        dosPath.c_str(),
-        GENERIC_READ,
-        FILE_SHARE_READ | FILE_SHARE_WRITE,  // 다른 프로세스가 쓰고 있어도 읽기 가능
-        nullptr,
-        OPEN_EXISTING,
-        FILE_ATTRIBUTE_NORMAL,  // NO_BUFFERING 제거 (섹터 정렬 문제 해결)
-        nullptr
-    );
-
-    if (hFile == INVALID_HANDLE_VALUE)
-    {
-        //err(L"[VerifyCanaryFile] Failed to open file: Error=%lu", GetLastError());
+    std::wstring volDos = volumeDosName ? volumeDosName : L"";
+    std::wstring dosPath = ConvertNtPathToDosPath(ntPath, volDos);
+    if ( dosPath.empty() || dosPath == ntPath )
         return false;
-    }
+
+    HANDLE hFile = CreateFileW(
+        dosPath.c_str(), GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+
+    if ( hFile == INVALID_HANDLE_VALUE )
+        return false;
 
     wil::unique_handle hFileGuard(hFile);
 
-    // 버퍼를 디스크로 강제 flush (memory-mapped write 반영)
-    //ok(L"[VerifyCanaryFile] Flushing file buffers to disk...");
-    if (!FlushFileBuffers(hFile))
-    {
-        DWORD flushError = GetLastError();
-        //warn(L"[VerifyCanaryFile] FlushFileBuffers failed: Error=%lu (continuing anyway)", flushError);
-        // flush 실패해도 계속 진행 (일부 파일은 flush를 지원하지 않음)
-    }
+    // Flush memory-mapped writes before reading.
+    FlushFileBuffers(hFile);
 
-    // 4KB 읽기 (커널과 동일한 크기)
-    const DWORD BUFFER_SIZE = 4096;
-    BYTE buffer[BUFFER_SIZE];
+    const DWORD BUF_SIZE = 4096;
+    BYTE buffer[BUF_SIZE];
     DWORD bytesRead = 0;
 
-    //ok(L"[VerifyCanaryFile] Reading file content...");
-    if (!ReadFile(hFile, buffer, BUFFER_SIZE, &bytesRead, nullptr))
+    if ( !ReadFile(hFile, buffer, BUF_SIZE, &bytesRead, nullptr) || bytesRead == 0 )
+        return false;
+
+    for ( DWORD i = 0; i < bytesRead; i++ )
     {
-        //err(L"[VerifyCanaryFile] ReadFile failed: Error=%lu", GetLastError());
-        return false;  // 읽기 실패 = 변경된 것으로 간주
+        if ( buffer[i] != 'A' )
+            return false; // Content modified; canary is no longer intact.
     }
 
-    if (bytesRead == 0)
-    {
-        //warn(L"[VerifyCanaryFile] File is empty or unreadable");
-        return false;  // 빈 파일 = 변경됨
-    }
-
-    //ok(L"[VerifyCanaryFile] Starting byte verification (bytesRead=%lu)...", bytesRead);
-
-    // 모든 바이트가 'A' (0x41)인지 확인 (커널과 동일한 로직)
-    for (DWORD i = 0; i < bytesRead; i++)
-    {
-        if (buffer[i] != 'A')
-        {
-            //warn(L"[VerifyCanaryFile] Non-'A' byte at offset %lu: 0x%02X", i, buffer[i]);
-            //err(L"[VerifyCanaryFile] RANSOMWARE DETECTED!");
-            return false;  // 변경됨!
-        }
-    }
-
-    //ok(L"[VerifyCanaryFile] All bytes are 'A' - file unchanged");
-    return true;  // 변경되지 않음
+    return true;
 }
+
+
+// ---- Driver management ----
 
 namespace Driver
 {
 
-    bool
-    OpenSharedMemory()
+// Open the named section created by the kernel; retry up to MAX_RETRIES times
+// to tolerate the window between driver load and section creation.
+bool OpenSharedMemory()
+{
+    const int MAX_RETRIES   = 10;
+    const DWORD RETRY_DELAY = 500;
+
+    for ( int retry = 0; retry < MAX_RETRIES; retry++ )
     {
-        const int MAX_RETRIES = 10;
-        const DWORD RETRY_DELAY_MS = 500;
-        for ( int retry = 0; retry < MAX_RETRIES; retry++ )
+        HANDLE hSection = ::OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, L"Global\\CanaryMonitorSharedMem");
+        if ( hSection )
         {
-            HANDLE hSection = ::OpenFileMappingW(
-                FILE_MAP_ALL_ACCESS,
-                FALSE,
-                L"Global\\CanaryMonitorSharedMem" 
-            );
-
-            if ( hSection )
-            {
-                Context.hSharedSection.reset(hSection);
-
-                PVOID pView =
-                    ::MapViewOfFile(Context.hSharedSection.get(), FILE_MAP_ALL_ACCESS, 0, 0, SHARED_MEMORY_SIZE);
-                if ( !pView )
-                {
-                    //perror(L"MapViewOfFile()");
-                    return false;
-                }
-                Context.pSharedData = static_cast<PCANARY_SHARED_DATA>(pView);
-                //ok(L"Shared memory mapped at %p", pView);
-                return true;
-            }
-
-            if ( retry < MAX_RETRIES - 1 )
-            {
-                //warn(L"OpenFileMapping() failed, retry %d/%d...", retry + 1, MAX_RETRIES);
-                Sleep(RETRY_DELAY_MS);
-            }
-        }
-
-        //perror(L"OpenFileMapping() failed after retries");
-        return false;
-    }
-
-    bool
-    Extract()
-    {
-        //dbg(L"Extracting driver from resources...");
-
-        const std::array<std::tuple<int, int, std::filesystem::path&>, 2> Resources = {{
-            {IDR_DRIVER, DRIVER_DATAFILE, Context.DriverTempPath},
-            {IDR_DRIVER_INF, DRIVER_DATAFILE_INF, Context.DriverInfTempPath},
-        }};
-
-        for ( auto const& [i, j, path] : Resources )
-        {
-            HRSRC hrRsc = ::FindResourceW(nullptr, MAKEINTRESOURCEW(i), MAKEINTRESOURCEW(j));
-            if ( !hrRsc )
-            {
-                //perror(L"FindResource()");
+            Context.hSharedSection.reset(hSection);
+            PVOID pView = ::MapViewOfFile(Context.hSharedSection.get(), FILE_MAP_ALL_ACCESS, 0, 0, SHARED_MEMORY_SIZE);
+            if ( !pView )
                 return false;
-            }
-
-            DWORD dwRsrcSize = ::SizeofResource(nullptr, hrRsc);
-            if ( !dwRsrcSize )
-            {
-                //perror(L"SizeofResource()");
-                return false;
-            }
-
-            HGLOBAL hgRsc = ::LoadResource(nullptr, hrRsc);
-            if ( !hgRsc )
-            {
-                //perror(L"LoadResource()");
-                return false;
-            }
-
-            //ok(L"Resource %d extracted", i);
-
-            // TODO huge race here but osef
-
-            wil::unique_handle hDriverFile(::CreateFileW(
-                path.wstring().c_str(),
-                GENERIC_WRITE,
-                0,
-                nullptr,
-                CREATE_ALWAYS,
-                FILE_ATTRIBUTE_NORMAL,
-                nullptr));
-            if ( !hDriverFile )
-            {
-                //perror(L"CreateFile()");
-                return false;
-            }
-
-            DWORD dwWritten;
-            if ( !::WriteFile(hDriverFile.get(), hgRsc, dwRsrcSize, &dwWritten, nullptr) )
-            {
-                //perror(L"WriteFile()");
-                return false;
-            }
-
-            if ( dwWritten != dwRsrcSize )
-            {
-                //err(L"Incomplete file write");
-                return false;
-            }
-
-            //dbg(L"File written to '%s'", path.wstring().c_str());
-        }
-
-        return true;
-    }
-
-    bool
-    Install()
-    {
-        //dbg(L"Installing FsDriver '%s'", Context.DriverInfTempPath.wstring().c_str());
-
-        const std::wstring cmdLine =
-            std::format(L"syssetup,SetupInfObjectInstallAction DefaultInstall 128 {}", Context.DriverInfTempPath.wstring());
-
-        const std::wstring fullCmd = std::format(L"C:\\windows\\system32\\rundll32.exe {}", cmdLine);
-
-        STARTUPINFOW si = {sizeof(si)};
-        PROCESS_INFORMATION pi = {};
-
-        if (!::CreateProcessW(nullptr,
-            const_cast<LPWSTR>(fullCmd.c_str()),
-            nullptr, nullptr, FALSE,
-            CREATE_NO_WINDOW,
-            nullptr, nullptr,
-            &si, &pi))
-        {
-            //perror(L"CreateProcess() for INF installation");
-            return false;
-        }
-
-        DWORD waitResult = ::WaitForSingleObject(pi.hProcess, 30000);
-        ::CloseHandle(pi.hProcess);
-        ::CloseHandle(pi.hThread);
-
-        if ( waitResult != WAIT_OBJECT_0 )
-        {
-            err(L"INF installation timeout or failed");
-            return false;
-        }
-
-        ok(L"MinifilterDriver installation completed");
-        ::Sleep(1000);
-
-        return true;
-    }
-
-    bool
-    Load()
-    {
-        //dbg(L"Loading driver '%s'", Context.DriverTempPath.c_str());
-
-        {
-            wil::unique_schandle hSCManager(::OpenSCManagerW(L"", SERVICES_ACTIVE_DATABASEW, SC_MANAGER_CREATE_SERVICE));
-            if ( !hSCManager )
-            {
-                perror(L"OpenSCManager()");
-                return false;
-            }
-
-            Context.hSCManager = std::move(hSCManager);
-        }
-
-        {
-            wil::unique_schandle hServiceCreate(::CreateServiceW(
-                Context.hSCManager.get(),
-                Context.ServiceName.c_str(),
-                Context.ServiceDescription.c_str(),
-                SERVICE_START | DELETE | SERVICE_STOP | SERVICE_QUERY_STATUS,
-                SERVICE_FILE_SYSTEM_DRIVER,
-                SERVICE_DEMAND_START,
-                SERVICE_ERROR_IGNORE,
-                Context.DriverTempPath.c_str(),
-                nullptr,
-                nullptr,
-                nullptr,
-                nullptr,
-                nullptr));
-            if ( !hServiceCreate )
-            {
-                if ( ::GetLastError() != ERROR_SERVICE_EXISTS )
-                {
-                    //perror(L"CreateService()");
-                    return false;
-                }
-
-                wil::unique_schandle hServiceOpen(::OpenServiceW(
-                    Context.hSCManager.get(),
-                    Context.ServiceName.c_str(),
-                    SERVICE_START | DELETE | SERVICE_STOP | SERVICE_QUERY_STATUS));
-                if ( !hServiceOpen )
-                {
-                    //perror(L"OpenService()");
-                    return false;
-                }
-
-                Context.hService = std::move(hServiceOpen);
-            }
-            else
-            {
-                Context.hService = std::move(hServiceCreate);
-            }
-        }
-
-        if ( !Context.hService )
-        {
-            //err(L"nope");
-            return false;
-        }
-
-        SERVICE_STATUS_PROCESS ssp;
-        DWORD dwBytesNeeded;
-        if ( !QueryServiceStatusEx(
-                 Context.hService.get(),
-                 SC_STATUS_PROCESS_INFO,
-                 (LPBYTE)&ssp,
-                 sizeof(SERVICE_STATUS_PROCESS),
-                 &dwBytesNeeded) )
-        {
-            //perror(L"QueryServiceStatusEx()");
-            return false;
-        }
-
-        if ( ssp.dwCurrentState == SERVICE_RUNNING )
-        {
-            //warn(L"Service '%s' is already running - skipping start", Context.ServiceName.c_str());
-            //ok(L"Service '%s' is active.", Context.ServiceName.c_str());
+            Context.pSharedData = static_cast<PCANARY_SHARED_DATA>(pView);
             return true;
         }
-        if ( ssp.dwCurrentState == SERVICE_START_PENDING )
-        {
-            //info(L"Service is stopping... waiting for it to stop completely");
-            DWORD dwStartTime = GetTickCount();
-            DWORD dwTimeout   = 30000;
-            while ( ssp.dwCurrentState == SERVICE_START_PENDING )
-            {
-                Sleep(ssp.dwWaitHint > 1000 ? ssp.dwWaitHint : 1000);
-                if ( !QueryServiceStatusEx(
-                            Context.hService.get(),
-                            SC_STATUS_PROCESS_INFO,
-                            (LPBYTE)&ssp,
-                            sizeof(SERVICE_STATUS_PROCESS),
-                            &dwBytesNeeded) )
-                {
-                    //perror(L"QueryServiceStatusEx()");
-                    return false;
-                }
-                if ( ssp.dwCurrentState == SERVICE_STOPPED )
-                {
-                    ok(L"CanaryMonitor Service stopped. Now starting...");
-                    break;
-                }
-                if ( ssp.dwCurrentState == SERVICE_RUNNING )
-                {
-                    ok(L"CanaryMonitor Service started successfully.");
-                    return true;
-                }
-                if ( GetTickCount() - dwStartTime > dwTimeout )
-                {
-                    err(L"Service start timed out.");
-                    return false;
-                }
-            }
-        } 
-        //dbg(L"Starting service '%s'", Context.ServiceName.c_str());
-
-        if ( !::StartServiceW(Context.hService.get(), 0, nullptr) )
-        {
-            DWORD dwError = ::GetLastError();
-            if ( dwError == ERROR_SERVICE_ALREADY_RUNNING )
-            {
-                //warn(L"Service is already running (race condition detected)");
-                //ok(L"Service '%s' is active.", Context.ServiceName.c_str());
-                return true;
-            }
-
-            //perror(L"StartService()");
-            return false;
-        }
-
-        ok(L"Service '%s' started successfully.", Context.ServiceName.c_str());
-        return true;
+        if ( retry < MAX_RETRIES - 1 )
+            Sleep(RETRY_DELAY);
     }
+    return false;
+}
 
-    bool
-    Open()
+bool Extract()
+{
+    const std::array<std::tuple<int, int, std::filesystem::path&>, 2> Resources = {{
+        {IDR_DRIVER, DRIVER_DATAFILE, Context.DriverTempPath},
+        {IDR_DRIVER_INF, DRIVER_DATAFILE_INF, Context.DriverInfTempPath},
+    }};
+
+    for ( auto const& [i, j, path] : Resources )
     {
-        const int MAX_RETRIES = 10;
-        const DWORD RETRY_DELAY_MS = 500; // 0.5초
-        for ( int retry = 0; retry < MAX_RETRIES; retry++ )
-        {
-            wil::unique_handle hPort {
-                [&]()
-                {
-                    HANDLE port {nullptr};
-                    auto hRes = ::FilterConnectCommunicationPort(PORT_PATH_WIDE, 0, nullptr, 0, nullptr, &port);
-                    return (hRes != S_OK) ? nullptr : port;
-                }()};
+        HRSRC hrRsc = ::FindResourceW(nullptr, MAKEINTRESOURCEW(i), MAKEINTRESOURCEW(j));
+        if ( !hrRsc ) return false;
 
-            if ( hPort )
-            {
-                //ok(L"CommPort open as %p", hPort.get());
-                Context.hPort = std::move(hPort);
-                return true;
-            }
-            if ( retry < MAX_RETRIES - 1 )
-            {
-                //warn(L"FilterConnectCommunicationPort() failed, retry %d/%d...", retry + 1, MAX_RETRIES);
-                Sleep(RETRY_DELAY_MS);
-            }
-        }
+        DWORD dwRsrcSize = ::SizeofResource(nullptr, hrRsc);
+        if ( !dwRsrcSize ) return false;
 
-        //perror(L"FilterConnectCommunicationPort() failed after retries");
+        HGLOBAL hgRsc = ::LoadResource(nullptr, hrRsc);
+        if ( !hgRsc ) return false;
+
+        wil::unique_handle hDriverFile(::CreateFileW(
+            path.wstring().c_str(), GENERIC_WRITE, 0, nullptr,
+            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr));
+        if ( !hDriverFile ) return false;
+
+        DWORD dwWritten;
+        if ( !::WriteFile(hDriverFile.get(), hgRsc, dwRsrcSize, &dwWritten, nullptr) )
+            return false;
+        if ( dwWritten != dwRsrcSize )
+            return false;
+    }
+    return true;
+}
+
+bool Install()
+{
+    const std::wstring cmdLine =
+        std::format(L"syssetup,SetupInfObjectInstallAction DefaultInstall 128 {}", Context.DriverInfTempPath.wstring());
+    const std::wstring fullCmd = std::format(L"C:\\windows\\system32\\rundll32.exe {}", cmdLine);
+
+    STARTUPINFOW si = {sizeof(si)};
+    PROCESS_INFORMATION pi = {};
+
+    if ( !::CreateProcessW(nullptr, const_cast<LPWSTR>(fullCmd.c_str()),
+            nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi) )
+        return false;
+
+    DWORD waitResult = ::WaitForSingleObject(pi.hProcess, 30000);
+    ::CloseHandle(pi.hProcess);
+    ::CloseHandle(pi.hThread);
+
+    if ( waitResult != WAIT_OBJECT_0 )
+    {
+        err(L"INF installation timeout or failed");
         return false;
     }
 
-    bool
-    Ioctl(UINT32 Code, PVOID InputData, DWORD InputDataLength, PVOID OutputData = nullptr, size_t OutputDataLength = 0)
-    {
-        u32 MessageSize = InputDataLength + sizeof(UINT32);
-        auto Message    = std::make_unique<u8[]>(MessageSize);
-        ::memset(Message.get(), 0, MessageSize);
-        ::memcpy(Message.get(), &Code, sizeof(UINT32));
-        if ( InputDataLength )
-            ::memcpy(Message.get() + sizeof(UINT32), InputData, InputDataLength);
+    ok(L"MinifilterDriver installation completed");
+    ::Sleep(1000);
+    return true;
+}
 
-        DWORD dwBytesReturned {0};
-        auto hRes = ::FilterSendMessage(
-            Context.hPort.get(),
-            Message.get(),
-            MessageSize,
-            OutputData,
-            OutputDataLength,
-            &dwBytesReturned);
-        if ( hRes != S_OK )
+bool Load()
+{
+    {
+        wil::unique_schandle hSCManager(::OpenSCManagerW(L"", SERVICES_ACTIVE_DATABASEW, SC_MANAGER_CREATE_SERVICE));
+        if ( !hSCManager )
         {
-            //err(L"FilterSendMessage() failed with %08x", hRes);
+            perror(L"OpenSCManager()");
             return false;
         }
-
-        return true;
+        Context.hSCManager = std::move(hSCManager);
     }
 
-
-    bool
-    Uninstall()
     {
-        SERVICE_STATUS_PROCESS ssp;
-        DWORD dwStartTime = GetTickCount();
-        DWORD dwBytesNeeded;
-        DWORD dwTimeout = 30000;
-        if (!QueryServiceStatusEx(Context.hService.get(), SC_STATUS_PROCESS_INFO, (LPBYTE)&ssp, sizeof(SERVICE_STATUS_PROCESS), &dwBytesNeeded))
+        wil::unique_schandle hServiceCreate(::CreateServiceW(
+            Context.hSCManager.get(),
+            Context.ServiceName.c_str(),
+            Context.ServiceDescription.c_str(),
+            SERVICE_START | DELETE | SERVICE_STOP | SERVICE_QUERY_STATUS,
+            SERVICE_FILE_SYSTEM_DRIVER,
+            SERVICE_DEMAND_START,
+            SERVICE_ERROR_IGNORE,
+            Context.DriverTempPath.c_str(),
+            nullptr, nullptr, nullptr, nullptr, nullptr));
+
+        if ( !hServiceCreate )
         {
-            //perror(L"QueryServiceStatusEx failed");
-            return false;
+            if ( ::GetLastError() != ERROR_SERVICE_EXISTS )
+                return false;
+
+            wil::unique_schandle hServiceOpen(::OpenServiceW(
+                Context.hSCManager.get(), Context.ServiceName.c_str(),
+                SERVICE_START | DELETE | SERVICE_STOP | SERVICE_QUERY_STATUS));
+            if ( !hServiceOpen )
+                return false;
+            Context.hService = std::move(hServiceOpen);
         }
+        else
+        {
+            Context.hService = std::move(hServiceCreate);
+        }
+    }
+
+    if ( !Context.hService )
+        return false;
+
+    SERVICE_STATUS_PROCESS ssp;
+    DWORD dwBytesNeeded;
+    if ( !QueryServiceStatusEx(Context.hService.get(), SC_STATUS_PROCESS_INFO,
+            (LPBYTE)&ssp, sizeof(SERVICE_STATUS_PROCESS), &dwBytesNeeded) )
+        return false;
+
+    if ( ssp.dwCurrentState == SERVICE_RUNNING )
+        return true;
+
+    if ( ssp.dwCurrentState == SERVICE_START_PENDING )
+    {
+        DWORD dwStartTime = GetTickCount();
+        while ( ssp.dwCurrentState == SERVICE_START_PENDING )
+        {
+            Sleep(ssp.dwWaitHint > 1000 ? ssp.dwWaitHint : 1000);
+            if ( !QueryServiceStatusEx(Context.hService.get(), SC_STATUS_PROCESS_INFO,
+                    (LPBYTE)&ssp, sizeof(SERVICE_STATUS_PROCESS), &dwBytesNeeded) )
+                return false;
+            if ( ssp.dwCurrentState == SERVICE_RUNNING )
+                return true;
+            if ( ssp.dwCurrentState == SERVICE_STOPPED )
+                break;
+            if ( GetTickCount() - dwStartTime > 30000 )
+            {
+                err(L"Service start timed out.");
+                return false;
+            }
+        }
+    }
+
+    if ( !::StartServiceW(Context.hService.get(), 0, nullptr) )
+    {
+        if ( ::GetLastError() == ERROR_SERVICE_ALREADY_RUNNING )
+            return true;
+        return false;
+    }
+
+    ok(L"Service '%s' started successfully.", Context.ServiceName.c_str());
+    return true;
+}
+
+bool Open()
+{
+    const int MAX_RETRIES   = 10;
+    const DWORD RETRY_DELAY = 500;
+
+    for ( int retry = 0; retry < MAX_RETRIES; retry++ )
+    {
+        wil::unique_handle hPort {[&]() {
+            HANDLE port {nullptr};
+            auto hRes = ::FilterConnectCommunicationPort(PORT_PATH_WIDE, 0, nullptr, 0, nullptr, &port);
+            return (hRes != S_OK) ? nullptr : port;
+        }()};
+
+        if ( hPort )
+        {
+            Context.hPort = std::move(hPort);
+            return true;
+        }
+        if ( retry < MAX_RETRIES - 1 )
+            Sleep(RETRY_DELAY);
+    }
+    return false;
+}
+
+bool Ioctl(UINT32 Code, PVOID InputData, DWORD InputDataLength, PVOID OutputData = nullptr, size_t OutputDataLength = 0)
+{
+    using u8  = unsigned char;
+    using u32 = unsigned int;
+
+    u32 MessageSize = InputDataLength + sizeof(UINT32);
+    auto Message    = std::make_unique<u8[]>(MessageSize);
+    ::memset(Message.get(), 0, MessageSize);
+    ::memcpy(Message.get(), &Code, sizeof(UINT32));
+    if ( InputDataLength )
+        ::memcpy(Message.get() + sizeof(UINT32), InputData, InputDataLength);
+
+    DWORD dwBytesReturned {0};
+    auto hRes = ::FilterSendMessage(
+        Context.hPort.get(), Message.get(), MessageSize,
+        OutputData, OutputDataLength, &dwBytesReturned);
+    return (hRes == S_OK);
+}
+
+bool Uninstall()
+{
+    SERVICE_STATUS_PROCESS ssp;
+    DWORD dwBytesNeeded;
+
+    if ( !QueryServiceStatusEx(Context.hService.get(), SC_STATUS_PROCESS_INFO,
+            (LPBYTE)&ssp, sizeof(SERVICE_STATUS_PROCESS), &dwBytesNeeded) )
+        return false;
+
+    if ( ssp.dwCurrentState == SERVICE_STOPPED )
+        return true;
+
+    if ( !ControlService(Context.hService.get(), SERVICE_CONTROL_STOP, (LPSERVICE_STATUS)&ssp) )
+    {
+        DWORD dwError = ::GetLastError();
+        if ( dwError != ERROR_SERVICE_NOT_ACTIVE && dwError != ERROR_SERVICE_CANNOT_ACCEPT_CTRL )
+            return false;
+    }
+
+    DWORD dwStartTime = GetTickCount();
+    while ( ssp.dwCurrentState != SERVICE_STOPPED )
+    {
+        Sleep(ssp.dwWaitHint > 0 ? ssp.dwWaitHint : 1000);
+        if ( !QueryServiceStatusEx(Context.hService.get(), SC_STATUS_PROCESS_INFO,
+                (LPBYTE)&ssp, sizeof(SERVICE_STATUS_PROCESS), &dwBytesNeeded) )
+            return false;
         if ( ssp.dwCurrentState == SERVICE_STOPPED )
         {
-            //ok(L"Service is already stopped.");
-            return true;
+            ok(L"CanaryMonitor Service stopped successfully.");
+            break;
         }
-        if ( !ControlService(Context.hService.get(),SERVICE_CONTROL_STOP, (LPSERVICE_STATUS)&ssp) )
-        {
-            DWORD dwError = ::GetLastError();
-            if ( dwError != ERROR_SERVICE_NOT_ACTIVE && dwError != ERROR_SERVICE_CANNOT_ACCEPT_CTRL )
-            {
-                //perror(L"ControlService failed");
-                return false;
-            }
-            //warn(L"Service is already stopping or stopped");
-        }
-        while ( ssp.dwCurrentState != SERVICE_STOPPED )
-        {
-            Sleep(ssp.dwWaitHint > 0 ? ssp.dwWaitHint : 1000);  // 최소 1초 대기
-            if ( !QueryServiceStatusEx(Context.hService.get(),SC_STATUS_PROCESS_INFO,(LPBYTE)&ssp,sizeof(SERVICE_STATUS_PROCESS), & dwBytesNeeded) )
-            {
-                //perror(L"QueryServiceStatusEx failed");
-                return false;
-            }
-            if ( ssp.dwCurrentState == SERVICE_STOPPED )
-            {
-                ok(L"CanaryMonitor Service stopped successfully.");
-                break;
-            }
-            if ( GetTickCount() - dwStartTime > dwTimeout ) 
-            {
-                //err(L"Service stop timed out.");
-                return false;
-            }
-            
-        }
-        return true;
-    }
-
-    bool
-    Delete()
-    {
-        if ( !DeleteService(Context.hService.get()) )
-        {
-            DWORD dwError = ::GetLastError();
-            if ( dwError == ERROR_SERVICE_MARKED_FOR_DELETE )
-            {
-                //warn(L"Service already marked for deletion - will be removed on next reboot");
-                return true; 
-            }
-            //perror(L"DeleteService failed");
+        if ( GetTickCount() - dwStartTime > 30000 )
             return false;
-        }
-        ok(L"CanaryMonitor Service deleted successfully.");
-        return true;
     }
+    return true;
+}
 
-} 
+bool Delete()
+{
+    if ( !DeleteService(Context.hService.get()) )
+    {
+        if ( ::GetLastError() == ERROR_SERVICE_MARKED_FOR_DELETE )
+            return true;
+        return false;
+    }
+    ok(L"CanaryMonitor Service deleted successfully.");
+    return true;
+}
+
+} // namespace Driver
+
 
 GlobalContext::~GlobalContext()
 {
-    if (pSharedData)
+    if ( pSharedData )
     {
         ::UnmapViewOfFile(pSharedData);
         pSharedData = nullptr;
-        //dbg(L"Sharedf memory unmapped");
     }
     if ( hService )
     {
-        //dbg("Stopping driver");
-        if ( !Driver::Uninstall() )
-        {
-            //err(L"Failed to uninstall");
-        }
-        //dbg(L"Deleting driver service...");
-        if ( !Driver::Delete() )
-        {
-            //err(L"Failed to delete the service.");
-        }
+        Driver::Uninstall();
+        Driver::Delete();
     }
 }
 
-BOOL
-HandlerRoutine(DWORD CtrlType)
+BOOL HandlerRoutine(DWORD CtrlType)
 {
     switch ( CtrlType )
     {
@@ -1288,43 +933,38 @@ HandlerRoutine(DWORD CtrlType)
     case CTRL_BREAK_EVENT:
     case CTRL_CLOSE_EVENT:
         break;
-
     default:
-        //err(L"Unknown CtrlType=%x", CtrlType);
         return FALSE;
     }
 
-    //dbg(L"Received ShutDown event");
-    if ( !::SetEvent(Context.hShutdownEvent.get()) )
-    {
-        //perror(L"SetEvent()");
-    }
-
+    ::SetEvent(Context.hShutdownEvent.get());
     return TRUE;
 }
 
-// IRP 타입을 문자열로 변환하는 헬퍼 함수
-const wchar_t* GetIrpTypeName(ULONG irpType, ULONG fileInfoClass = 0) {
-    switch (irpType) {
-        case 0x00: return L"CREATE";
-        case 0x03: return L"READ";
-        case 0x04: return L"WRITE";
-        case 0x12: return L"CLEANUP";
-        case 0x06:
-            if (fileInfoClass == 13 || fileInfoClass == 64)
-                return L"DELETE";
-            else if (fileInfoClass == 10 || fileInfoClass == 65)
-                return L"RENAME";
-            else
-                return L"SETINFO";
-        default: return L"UNKNOWN";
+
+// ---- IRP type name helper ----
+
+const wchar_t* GetIrpTypeName(ULONG irpType, ULONG fileInfoClass = 0)
+{
+    switch ( irpType )
+    {
+    case 0x00: return L"CREATE";
+    case 0x03: return L"READ";
+    case 0x04: return L"WRITE";
+    case 0x12: return L"CLEANUP";
+    case 0x06:
+        if ( fileInfoClass == 13 || fileInfoClass == 64 ) return L"DELETE";
+        if ( fileInfoClass == 10 || fileInfoClass == 65 ) return L"RENAME";
+        return L"SETINFO";
+    default:   return L"UNKNOWN";
     }
 }
 
-int
-MainLoop()
+
+// ---- Main event loop ----
+
+int MainLoop()
 {
-    //info(L"Starting ransomware detection loop with SHARED MEMORY...");
     info(L"Waiting for ransomware to touch canary files...");
 
     const std::array Handles {
@@ -1334,150 +974,110 @@ MainLoop()
 
     while ( true )
     {
-        DWORD dwRes = ::WaitForMultipleObjects(Handles.size(), Handles.data(), false, 100 ) - WAIT_OBJECT_0;
-        switch ( dwRes )
+        DWORD dwWait = ::WaitForMultipleObjects(
+            static_cast<DWORD>(Handles.size()), Handles.data(), FALSE, 100);
+
+        switch ( dwWait )
         {
         case WAIT_TIMEOUT:
+            // Poll for events that may have been written before the signal was delivered.
             if ( Context.pSharedData )
             {
                 PCANARY_SHARED_QUEUE pQueue = (PCANARY_SHARED_QUEUE)Context.pSharedData;
-                LONG currentRead = pQueue->ReadPos;
-                LONG currentWrite = pQueue->WritePos;
-
-                if (currentRead < currentWrite)
-                {
-                    //warn(L"Event not received, but data found in queue! (Read=%d, Write=%d)", currentRead, currentWrite);
-                    goto ProcessDetection; // case 1 로직으로 이동
-                }
+                if ( pQueue->ReadPos < pQueue->WritePos )
+                    goto ProcessDetection;
             }
-            continue; // 다시 대기
+            continue;
+
         case WAIT_FAILED:
-            err(L"Received event=%x, leaving", dwRes);
+            err(L"WaitForMultipleObjects failed (Error=0x%lx), leaving", ::GetLastError());
             return -1;
-        case 0:
-            //ok(L"Received termination event");
+
+        case WAIT_OBJECT_0 + 0: // shutdown signal
             return 0;
-        case 1:
+
+        case WAIT_OBJECT_0 + 1: // kernel activity signal
             ProcessDetection:
-            if ( Context.pSharedData )
+            if ( !Context.pSharedData )
+                break;
             {
-                // 큐 타입캐스팅
                 PCANARY_SHARED_QUEUE pQueue = (PCANARY_SHARED_QUEUE)Context.pSharedData;
-
-                // 큐에서 모든 대기 중인 이벤트 소비
                 int processedCount = 0;
-                const int MAX_BATCH_SIZE = 100; // 무한 루프 방지
+                const int MAX_BATCH = 100;
 
-                // 큐에 이벤트가 있는 동안 계속 처리
-                while (processedCount < MAX_BATCH_SIZE)
+                while ( processedCount < MAX_BATCH )
                 {
-                    // 매 루프마다 최신 값을 읽음 (race condition 방지)
-                    LONG currentRead = pQueue->ReadPos;
+                    LONG currentRead  = pQueue->ReadPos;
                     LONG currentWrite = pQueue->WritePos;
+                    if ( currentRead >= currentWrite )
+                        break;
 
-                    if (currentRead >= currentWrite)
-                    {
-                        break; // 더 이상 처리할 이벤트가 없음
-                    }
-
-                    // 큐에서 이벤트 데이터 추출
+                    // Copy event to stack to avoid races with concurrent kernel writes.
                     LONG readIndex = currentRead % CANARY_QUEUE_SIZE;
                     PCANARY_EVENT pEvent = &pQueue->Events[readIndex];
 
-                    // 로컬 변수에 복사 (race condition 방지)
-                    ULONG pid = pEvent->SuspendedPid;
-                    ULONG irpType = pEvent->IrpType;
+                    ULONG pid           = pEvent->SuspendedPid;
+                    ULONG irpType       = pEvent->IrpType;
                     ULONG fileInfoClass = pEvent->FileInformationClass;
-                    ULONG needResume = pEvent->NeedsResume;
+                    ULONG needResume    = pEvent->NeedsResume;
                     WCHAR processName[64];
                     WCHAR filePath[128];
+                    WCHAR volumeDosName[8];
                     wcscpy_s(processName, pEvent->ProcessName);
                     wcscpy_s(filePath, pEvent->CanaryFilePath);
+                    wcscpy_s(volumeDosName, pEvent->VolumeDosName);
                     const wchar_t* displayName = (processName[0] != L'\0') ? processName : L"<unknown>";
 
-                    // ReadPos 증가 (다음 이벤트로 이동)
-                    // 원자적으로 증가시켜 다른 스레드와의 경쟁 방지
-                    LONG nextRead = currentRead + 1;
-                    pQueue->ReadPos = nextRead;
+                    pQueue->ReadPos = currentRead + 1;
                     processedCount++;
 
-                    if (pQueue->OverflowCount > 0) {
-                        //warn(L"WARNING: Queue overflow count = %lu (some events were overwritten)", pQueue->OverflowCount);
-                    }
+                    if ( g_SuspendTracker.IsAlreadySuspended(pid) )
+                        continue;
 
-                    // 이미 suspend된 프로세스인지 확인 (중복 suspend 방지)
-                    if (g_SuspendTracker.IsAlreadySuspended(pid))
+                    if ( g_TrustedTracker.IsTrusted(pid) )
                     {
-                        //warn(L"Process %lu is ALREADY SUSPENDED - ignoring duplicate detection", pid);
-                        continue;  // 다음 이벤트로
-                    }
-
-                    // 서명 검증 통과한 프로세스인지 확인 (로그 출력 방지)
-                    if (g_TrustedTracker.IsTrusted(pid))
-                    {
-                        // 서명 검증 통과한 프로세스는 로그 출력 없이 조기 필터링
-                        // 프로세스가 여전히 유효한지 확인
-                        HANDLE hProcCheck = ::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-                        if (!hProcCheck)
-                        {
-                            // 프로세스가 종료되었으면 추적에서 제거
+                        if ( !IsProcessAlive(pid) )
                             g_TrustedTracker.RemoveIfInvalid(pid);
-                        }
-                        else
-                        {
-                            ::CloseHandle(hProcCheck);
-                        }
-                        continue;  // 로그 출력 없이 다음 이벤트로
+                        continue;
                     }
 
-                    // CREATE/READ IRP 제한 체크 (Suspend 전에!)
                     if ( !g_IrpCounter.ShouldProcessIrp(pid, irpType) )
-                    {
-                        //warn(L"IRP limit exceeded for PID %lu - ignoring (no suspend/dump)", pid);
-                        continue;  // 다음 이벤트로
-                    }
+                        continue;
 
                     wil::unique_handle hProcess {
-                    ::OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_DUP_HANDLE | PROCESS_SUSPEND_RESUME, false, pid)};
-
+                        ::OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ |
+                                      PROCESS_DUP_HANDLE | PROCESS_SUSPEND_RESUME, false, pid)};
                     if ( !hProcess )
                     {
-                        //perror(L"OpenProcess()");
-                        //warn(L"Process already suspended or no longer exists");
                         g_SuspendTracker.RemoveIfInvalid(pid);
                         g_TrustedTracker.RemoveIfInvalid(pid);
-                        continue;  // 다음 이벤트로
+                        continue;
                     }
 
-                    // CanaryMonitor.exe는 자체 프로세스이므로 항상 화이트리스트
-                    // 1. 현재 프로세스 PID 직접 비교 (가장 확실한 방법)
-                    // 2. 프로세스 이름 비교 (백업)
-                    if (pid == g_CanaryMonitorPid || 
-                        _wcsicmp(displayName, L"CanaryMonitor.exe") == 0 || 
-                        _wcsicmp(displayName, L"CanaryMonitor") == 0 ||
-                        wcsstr(displayName, L"CanaryMonitor") != nullptr)
+                    // Whitelist the monitor process itself to prevent self-suspension.
+                    if ( pid == g_CanaryMonitorPid ||
+                         _wcsicmp(displayName, L"CanaryMonitor.exe") == 0 ||
+                         _wcsicmp(displayName, L"CanaryMonitor") == 0 ||
+                         wcsstr(displayName, L"CanaryMonitor") != nullptr )
                     {
-                        // CanaryMonitor.exe는 신뢰된 프로세스로 등록 (로그 출력 없이)
                         g_TrustedTracker.MarkAsTrusted(pid);
                         g_IrpCounter.ResetProcessCount(pid);
-                        continue;  // 다음 이벤트로 (suspend/dump 생략, 로그 출력 없음)
+                        continue;
                     }
 
+                    // Phase 1: digital signature verification.
                     std::wstring imagePath;
                     std::wstring signatureReason;
                     bool signatureValid = false;
-                    
-                    // 프로세스 이미지 경로 가져오기
-                    if (GetProcessImagePath(hProcess.get(), imagePath))
+
+                    if ( GetProcessImagePath(hProcess.get(), imagePath) )
                     {
-                        // 서명 검증 (실패 이유도 함께 저장)
                         signatureValid = VerifyFileSignature(imagePath, &signatureReason);
-                        if (signatureValid)
+                        if ( signatureValid )
                         {
-                            // 서명 검증 통과한 프로세스를 신뢰된 프로세스로 등록
                             g_TrustedTracker.MarkAsTrusted(pid, imagePath);
                             g_IrpCounter.ResetProcessCount(pid);
-                            continue;  // 다음 이벤트로 (suspend/dump 생략)
+                            continue;
                         }
                     }
                     else
@@ -1485,51 +1085,28 @@ MainLoop()
                         signatureReason = L"Path unavailable";
                     }
 
-                    // 해시 화이트리스트 검증 (서명 검증 실패 시)
+                    // Phase 2: SHA-256 hash whitelist fallback.
                     bool hashWhitelistHit = false;
-                    std::wstring fileHashHex;
-                    std::wstring hashStatus = L"N/A";
-                    
-                    if (!imagePath.empty())
+                    if ( !imagePath.empty() )
                     {
-                        if ( ComputeFileSha256(imagePath, fileHashHex) )
+                        std::wstring fileHashHex;
+                        if ( ComputeFileSha256(imagePath, fileHashHex) && IsProcessHashWhitelisted(fileHashHex) )
                         {
-                            if ( IsProcessHashWhitelisted(fileHashHex) )
-                            {
-                                // 해시 화이트리스트에 있는 프로세스도 신뢰된 프로세스로 등록
-                                g_TrustedTracker.MarkAsTrusted(pid, imagePath);
-                                g_IrpCounter.ResetProcessCount(pid);
-                                hashWhitelistHit = true;
-                                hashStatus = L"Whitelisted";
-                            }
-                            else
-                            {
-                                hashStatus = L"Not whitelisted";
-                            }
+                            g_TrustedTracker.MarkAsTrusted(pid, imagePath);
+                            g_IrpCounter.ResetProcessCount(pid);
+                            hashWhitelistHit = true;
                         }
-                        else
-                        {
-                            hashStatus = L"Compute failed";
-                        }
-                    }
-                    
-                    if (signatureReason.empty())
-                    {
-                        signatureReason = L"Invalid";
                     }
 
-                    // 해시 화이트리스트도 통과하지 못한 경우에만 로그 출력
                     if ( hashWhitelistHit )
-                    {
-                        // 화이트리스트 통과 시 로그 출력 없이 조기 종료
-                        continue; // suspend/dump 생략
-                    }
-                    else
-                    {
-                        // DETECTION 로그 출력 (signature, hash 정보 제거)
-                        ok(L"[DETECTION] PID=%lu, Process=%s", pid, displayName);
-                    }
+                        continue;
 
+                    if ( signatureReason.empty() )
+                        signatureReason = L"Invalid";
+
+                    ok(L"[DETECTION] PID=%lu, Process=%s", pid, displayName);
+
+                    // Suspend the suspect process before further analysis.
                     NTSTATUS suspendStatus = NtSuspendProcess(hProcess.get());
                     if ( NT_SUCCESS(suspendStatus) )
                     {
@@ -1539,108 +1116,74 @@ MainLoop()
                     else
                     {
                         err(L"[SUSPEND] Failed (Status=0x%08X) - PID=%lu, Process=%s", suspendStatus, pid, displayName);
-                        continue;  // 다음 이벤트로
+                        continue;
                     }
 
-                    if (irpType == 0x04 || irpType == 0x12)  // IRP_MJ_WRITE or IRP_MJ_CLEANUP
+                    // WRITE / CLEANUP: verify canary content before deciding to keep the process suspended.
+                    if ( irpType == 0x04 || irpType == 0x12 )
                     {
-                        //ok(L"[VERIFY] Starting file verification for NT path: %s", filePath);
-
-                        bool fileUnchanged = VerifyCanaryFile(filePath);
-
-                        if (fileUnchanged)
+                        if ( VerifyCanaryFile(filePath, volumeDosName) )
                         {
-                            //ok(L"File unchanged - False alarm! Resuming process %lu", pid);
                             ResumeProcessIfNeeded(hProcess.get(), pid, 1);
-                            continue;  // 다음 이벤트로
+                            continue;
                         }
-                        else
-                        {
-                            //err(L"FILE MODIFIED DETECTED! Ransomware encryption confirmed!");
-                        }
+                        // Content modified - ransomware confirmed; process remains suspended.
                     }
 
-                    // DUMP 로그는 성공/실패 시에만 출력 (생성 중 메시지 제거)
-
+                    // Construct a unique dump file name.
                     const wchar_t* irpName = GetIrpTypeName(irpType, fileInfoClass);
 
                     std::wstring safeProcessName = displayName;
-                    if (safeProcessName.empty())
-                    {
+                    if ( safeProcessName.empty() )
                         safeProcessName = L"unknown";
-                    }
-                    for (auto& ch : safeProcessName)
+                    for ( auto& ch : safeProcessName )
                     {
-                        if (ch == L'\\' || ch == L'/' || ch == L':' || ch == L'*' || ch == L'?' ||
-                            ch == L'"' || ch == L'<' || ch == L'>' || ch == L'|')
-                        {
+                        if ( ch == L'\\' || ch == L'/' || ch == L':' || ch == L'*' ||
+                             ch == L'?' || ch == L'"' || ch == L'<' || ch == L'>' || ch == L'|' )
                             ch = L'_';
-                        }
                     }
 
                     std::wstring dumpName = std::format(L"{}_{}_{}_{}.dmp", pid, safeProcessName, irpName, dumpSerial);
                     std::filesystem::path mzDir = L"C:\\Windows\\Temp\\MZ";
-                    if (!std::filesystem::exists(mzDir)) {
+                    if ( !std::filesystem::exists(mzDir) )
                         std::filesystem::create_directories(mzDir);
-                    }
                     std::filesystem::path DumpFilePath = mzDir / dumpName;
-                    
 
                     wil::unique_handle hDumpFile {::CreateFileW(
-                        DumpFilePath.c_str(),
-                        GENERIC_WRITE,
-                        0,
-                        nullptr,
-                        CREATE_ALWAYS,
-                        FILE_ATTRIBUTE_NORMAL,
-                        nullptr)};
+                        DumpFilePath.c_str(), GENERIC_WRITE, 0, nullptr,
+                        CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr)};
                     if ( !hDumpFile )
                     {
-                        //perror(L"CreateFileW()");
                         err(L"[DUMP] Failed to create dump file - resuming process anyway");
                         ResumeProcessIfNeeded(hProcess.get(), pid, needResume);
-                        continue;  // 다음 이벤트로
+                        continue;
                     }
 
                     MINIDUMP_EXCEPTION_INFORMATION ExceptionParam {};
                     MINIDUMP_USER_STREAM_INFORMATION UserStreamParam {};
 
-                     if ( ::MiniDumpWriteDump(
-                             hProcess.get(),
-                             pid,
-                             hDumpFile.get(),
-                             (MINIDUMP_TYPE)(MINIDUMP_TYPE::MiniDumpNormal | MINIDUMP_TYPE::MiniDumpWithDataSegs |
-                                             MINIDUMP_TYPE::MiniDumpWithHandleData | MINIDUMP_TYPE::MiniDumpWithFullMemory),
-                             &ExceptionParam,
-                             &UserStreamParam,
-                             nullptr) )
-                     {
-                        // Dump 성공
-                        ok(L"[DUMP] Success - PID=%lu dumped to: '%s'",pid, DumpFilePath.c_str());
-                        //ok(L"PID=%lu dumped to: '%s'", pid, DumpFilePath.c_str());
-                        //ok(L"NEXT STEP: Analyze this dump file to extract encryption keys");
-                        dumpSerial++;
-                        ResumeProcessIfNeeded(hProcess.get(), pid, needResume);
+                    if ( ::MiniDumpWriteDump(
+                             hProcess.get(), pid, hDumpFile.get(),
+                             (MINIDUMP_TYPE)(MiniDumpNormal | MiniDumpWithDataSegs |
+                                             MiniDumpWithHandleData | MiniDumpWithFullMemory),
+                             &ExceptionParam, &UserStreamParam, nullptr) )
+                    {
+                        ok(L"[DUMP] Success - PID=%lu dumped to: '%s'", pid, DumpFilePath.c_str());
                     }
                     else
                     {
-                        //perror(L"MiniDumpWriteDump()");
                         err(L"[DUMP] MiniDumpWriteDump failed for PID=%lu (Error=%lu)", pid, GetLastError());
-                        dumpSerial++;
-                        ResumeProcessIfNeeded(hProcess.get(), pid, needResume);
                     }
-                }
-                /*
-                if (processedCount > 0) {
-                    ok(L"Batch processed %d events from queue", processedCount);
-                }
-                */
 
-                // EventFlag 초기화 (모든 이벤트 처리 완료 후)
+                    dumpSerial++;
+                    ResumeProcessIfNeeded(hProcess.get(), pid, needResume);
+                }
+
                 pQueue->EventFlag = 0;
                 ::ResetEvent(Context.hActivityEvent.get());
             }
             break;
+
         default:
             break;
         }
@@ -1649,51 +1192,31 @@ MainLoop()
 }
 
 
-int
-wmain(int argc, const wchar_t* argv)
+int wmain(int argc, const wchar_t* argv[])
 {
-    // 해시 화이트리스트 초기화 (설정 파일 로드)
+    UNREFERENCED_PARAMETER(argc);
+    UNREFERENCED_PARAMETER(argv);
+
     InitializeHashWhitelist();
 
-    if ( !Driver::Extract() )
-    {
-        err(L"Driver extraction failed");
-        return -1;
-    }
-
-    if ( !Driver::Install() )
-    {
-        err(L"Driver installation failed");
-        return -1;
-    }
-
-    if ( !Driver::Load() )
-    {
-        err(L"Driver loading failed");
-        return -1;
-    }
-
-    if ( !Driver::Open() )
-    {
-        err(L"Driver open failed");
-        return -1;
-    }
-
+    if ( !Driver::Extract() )   { err(L"Driver extraction failed");   return -1; }
+    if ( !Driver::Install() )   { err(L"Driver installation failed"); return -1; }
+    if ( !Driver::Load() )      { err(L"Driver loading failed");      return -1; }
+    if ( !Driver::Open() )      { err(L"Driver open failed");         return -1; }
     if ( !Driver::OpenSharedMemory() )
     {
         err(L"Shared memory open failed");
         return -1;
     }
 
+    // Synchronize ReadPos to current WritePos so that events written between
+    // driver load and this point are not replayed on startup.
     if ( Context.pSharedData )
     {
         PCANARY_SHARED_QUEUE pQueue = (PCANARY_SHARED_QUEUE)Context.pSharedData;
-        pQueue->WritePos = 0;
-        pQueue->ReadPos = 0;
-        pQueue->EventFlag = 0;
-        pQueue->TotalDetections = 0;
-        pQueue->OverflowCount = 0;
-        //ok(L"Shared memory queue initialized (Read=0, Write=0)");
+        pQueue->ReadPos = pQueue->WritePos;
+        ok(L"[QUEUE] Synced ReadPos=%ld (WritePos=%ld, TotalDetections=%lu, Overflows=%lu)",
+           pQueue->ReadPos, pQueue->WritePos, pQueue->TotalDetections, pQueue->OverflowCount);
     }
 
     if ( !Driver::Ioctl(Comms::Ioctl::SetActivityEvent, Context.hActivityEvent.addressof(), sizeof(HANDLE)) )
@@ -1702,24 +1225,15 @@ wmain(int argc, const wchar_t* argv)
         return -1;
     }
 
-    // 현재 실행 중인 CanaryMonitor 프로세스의 PID 저장
     g_CanaryMonitorPid = static_cast<ULONG>(::GetCurrentProcessId());
-    //ok(L"CanaryMonitor PID: %lu", g_CanaryMonitorPid);
 
-    //ok(L"Handshake with driver done...");
     if ( !::SetConsoleCtrlHandler((PHANDLER_ROUTINE)HandlerRoutine, true) )
     {
         perror(L"SetConsoleCtrlHandler()");
         return -1;
     }
-    //ok(L"Starting main monitoring loop...");
-    //ok(L"IRP Counter Manager initialized");
+
     auto bRes = MainLoop();
-    if ( !::SetConsoleCtrlHandler((PHANDLER_ROUTINE)HandlerRoutine, false) )
-    {
-        perror(L"SetConsoleCtrlHandler()");
-    }
-    //ok(L"MainLoop exited");
-    //g_IrpCounter.PrintCounts();  // 디버깅용
+    ::SetConsoleCtrlHandler((PHANDLER_ROUTINE)HandlerRoutine, false);
     return bRes;
 }

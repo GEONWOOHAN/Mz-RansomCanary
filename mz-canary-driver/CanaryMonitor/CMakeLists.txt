@@ -18,33 +18,47 @@ set(MONITOR_VERSION_MAJOR ${PROJECT_VERSION_MAJOR} CACHE INTERNAL "MONITOR_VERSI
 set(MONITOR_VERSION_MINOR ${PROJECT_VERSION_MINOR} CACHE INTERNAL "MONITOR_VERSION_MINOR")
 set(MONITOR_VERSION_PATCH ${PROJECT_VERSION_PATCH} CACHE INTERNAL "MONITOR_VERSION_PATCH")
 
-set(MONITOR_RC_FILE ${CMAKE_BINARY_DIR}/CanaryMonitor.rc)
-set(MONITOR_RES_FILE ${CMAKE_BINARY_DIR}/CanaryMonitor.res)
+set(MONITOR_RC_FILE ${CMAKE_CURRENT_BINARY_DIR}/CanaryMonitor.rc)
 
-cmake_path(SET MONITOR_DRIVER_PATH "$ENV{TEMP}/MinifilterDriver.sys")
+# Required by CanaryMonitor.rc.in for @MONITOR_DRIVER_PATH@ / @MONITOR_DRIVER_INF_PATH@ substitution.
+cmake_path(SET MONITOR_DRIVER_PATH     "$ENV{TEMP}/MinifilterDriver.sys")
 cmake_path(SET MONITOR_DRIVER_INF_PATH "$ENV{TEMP}/MinifilterDriver.inf")
-configure_file(${PROJECT_NAME}.rc.in ${MONITOR_RC_FILE} NEWLINE_STYLE WIN32 ESCAPE_QUOTES)
 
-add_executable(${PROJECT_NAME} WIN32 CanaryMonitor.cpp)
-add_dependencies(${PROJECT_NAME} MinifilterDriver)
+configure_file(
+    ${CMAKE_CURRENT_SOURCE_DIR}/CanaryMonitor.rc.in
+    ${MONITOR_RC_FILE}
+    NEWLINE_STYLE WIN32
+    ESCAPE_QUOTES
+)
 
-target_include_directories(${PROJECT_NAME} PUBLIC ./Include $<TARGET_PROPERTY:WIL,INTERFACE_INCLUDE_DIRECTORIES>)
-target_compile_features(${PROJECT_NAME} PUBLIC cxx_std_20)
+# RC file is listed as a source; CMake's built-in RC compiler handles compilation,
+# eliminating the environment-dependent add_custom_command / rc.exe invocation.
+add_executable(${PROJECT_NAME}
+    ${CMAKE_CURRENT_SOURCE_DIR}/CanaryMonitor.cpp
+    ${MONITOR_RC_FILE}
+)
 
-target_compile_options(
-    ${PROJECT_NAME}
+target_compile_features(${PROJECT_NAME} PRIVATE cxx_std_20)
+
+target_compile_options(${PROJECT_NAME}
     PUBLIC
     $<$<COMPILE_LANGUAGE:CXX>:/Zc:__cplusplus>
-
     PRIVATE
     $<IF:$<CONFIG:Debug>,/WX- /Gm- /permissive- /wd4819,/WX- /permissive /wd4819>
     $<$<NOT:$<STREQUAL:${CMAKE_GENERATOR_PLATFORM},arm64>>:$<$<CONFIG:Debug>:/fsanitize=address>>
 )
 
-target_link_options(${PROJECT_NAME} PUBLIC /SUBSYSTEM:Console)
+target_include_directories(${PROJECT_NAME} PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/Include
+    $<TARGET_PROPERTY:WIL,INTERFACE_INCLUDE_DIRECTORIES>
+)
 
-target_link_libraries(${PROJECT_NAME}
-    ${MONITOR_RES_FILE}
+target_link_options(${PROJECT_NAME} PRIVATE
+    /SUBSYSTEM:Console
+    "/MANIFESTUAC:level='requireAdministrator' uiAccess='false'"
+)
+
+target_link_libraries(${PROJECT_NAME} PRIVATE
     ntdll.lib
     kernel32.lib
     Advapi32.lib
@@ -57,15 +71,9 @@ target_link_libraries(${PROJECT_NAME}
     FltLib.lib
 )
 
-set_target_properties(${PROJECT_NAME} PROPERTIES LINK_FLAGS " /level='requireAdministrator' /uiAccess='false' ")
+if(TARGET MinifilterDriver)
+    add_dependencies(${PROJECT_NAME} MinifilterDriver)
+endif()
 
 install(TARGETS ${PROJECT_NAME} DESTINATION Tools)
 install(FILES $<TARGET_PDB_FILE:${PROJECT_NAME}> DESTINATION Tools OPTIONAL)
-
-add_custom_command(
-    TARGET ${PROJECT_NAME} PRE_BUILD
-    COMMAND
-    rc /nologo /I $<TARGET_PROPERTY:${PROJECT_NAME},INCLUDE_DIRECTORIES> /fo ${MONITOR_RES_FILE} /r ${MONITOR_RC_FILE}
-    COMMENT
-    "Compiling '${MONITOR_RES_FILE}' resource file"
-)

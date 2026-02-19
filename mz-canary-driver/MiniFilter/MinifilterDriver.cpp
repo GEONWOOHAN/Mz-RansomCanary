@@ -1,8 +1,19 @@
+/*
+ * MinifilterDriver.cpp
+ *
+ * Filesystem minifilter for canary-based ransomware detection.
+ * Monitors five IRP types (CREATE, READ, WRITE, CLEANUP, SET_INFORMATION)
+ * on canary files and publishes events to a lock-free shared memory queue
+ * consumed by the CanaryMonitor usermode component.
+ *
+ * Based on canary-driver by Christophe Alladoum (Elastic).
+ */
+
 #include "MinifilterDriver.hpp"
 
-#include "../Common/Log.hpp"
-#include "../Common/SharedMemory.hpp"
-#include "../Common/Utils.hpp"
+#include "Log.hpp"
+#include "SharedMemory.hpp"
+#include "Utils.hpp"
 
 
 #pragma prefast(disable : __WARNING_ENCODE_MEMBER_FUNCTION_POINTER, "Not valid for kernel mode drivers")
@@ -13,53 +24,76 @@
 #pragma alloc_text(PAGE, MinifilterDriverInstanceSetup)
 #endif
 
-#define MAGIC_FILENAME_PATTERN L"*\\MZCOMPANY.*" // 모든 확장자 커버 ex) .jpg .doc .xlsx
+// Canary filename pattern; matches all extensions.
+#define MAGIC_FILENAME_PATTERN L"*\\MZCOMPANY.*"
 
 GlobalContext* Context {nullptr};
 
-// Function declarations
 
-FLT_PREOP_CALLBACK_STATUS
-MinifilterDriverPreReadOperation(
-    _Inout_ PFLT_CALLBACK_DATA Data,
-    _In_ PCFLT_RELATED_OBJECTS FltObjects,
-    _Flt_CompletionContext_Outptr_ PVOID* CompletionContext);
+// Forward declarations.
+static NTSTATUS InitializeSharedMemory();
+static NTSTATUS NotifyUsermode(ULONG ProcessId, PCUNICODE_STRING FilePath, PFLT_VOLUME Volume, ULONG IrpMajorFunction, ULONG FileInfoClass);
+static BOOLEAN  ShouldProcessCanaryAccess(_In_ PCFLT_RELATED_OBJECTS FltObjects, _Out_ PULONG ProcessId, _Out_ PEPROCESS* Process);
 
-FLT_PREOP_CALLBACK_STATUS
-MinifilterDriverPreWriteOperation(
-    _Inout_ PFLT_CALLBACK_DATA Data,
-    _In_ PCFLT_RELATED_OBJECTS FltObjects,
-    _Flt_CompletionContext_Outptr_ PVOID* CompletionContext);
+static FLT_PREOP_CALLBACK_STATUS HandleCanaryAccess(_In_ PCFLT_RELATED_OBJECTS FltObjects, ULONG IrpType);
 
-FLT_PREOP_CALLBACK_STATUS
-MinifilterDriverPreCleanupOperation(
-    _Inout_ PFLT_CALLBACK_DATA Data,
-    _In_ PCFLT_RELATED_OBJECTS FltObjects,
-    _Flt_CompletionContext_Outptr_ PVOID* CompletionContext);
-
-FLT_PREOP_CALLBACK_STATUS
-MinifilterDriverPreCreateOperation(
-    _Inout_ PFLT_CALLBACK_DATA Data,
-    _In_ PCFLT_RELATED_OBJECTS FltObjects,
-    _Flt_CompletionContext_Outptr_ PVOID* CompletionContext);
-
-FLT_PREOP_CALLBACK_STATUS
-MinifilterDriverPreSetInformationOperation(
-    _Inout_ PFLT_CALLBACK_DATA Data,
-    _In_ PCFLT_RELATED_OBJECTS FltObjects,
-    _Flt_CompletionContext_Outptr_ PVOID* CompletionContext);
-
-static NTSTATUS
-InitializeSharedMemory();
-static NTSTATUS
-NotifyUsermode(ULONG ProcessId, PCUNICODE_STRING FilePath, ULONG IrpMajorFunction, ULONG FileInfoClass);
-static BOOLEAN
-ShouldProcessCanaryAccess(_In_ PCFLT_RELATED_OBJECTS FltObjects, _Out_ PULONG ProcessId, _Out_ PEPROCESS* Process);
+FLT_PREOP_CALLBACK_STATUS MinifilterDriverPreSetInformationOperation(
+    _Inout_ PFLT_CALLBACK_DATA Data, _In_ PCFLT_RELATED_OBJECTS FltObjects, _Flt_CompletionContext_Outptr_ PVOID* CompletionContext);
 
 extern const FLT_REGISTRATION FilterRegistration;
 
+
+// ---- Volume DOS name resolution ----
+
+/*
+ * Resolve the DOS volume name (e.g. "C:") for a given FLT_VOLUME object.
+ * Uses FltGetDiskDeviceObject and IoVolumeDeviceToDosName.
+ * Must be called at IRQL <= APC_LEVEL.
+ * Returns the number of WCHARs written (excluding the null terminator), or 0 on failure.
+ */
+static USHORT
+GetVolumeDosName(_In_ PFLT_VOLUME Volume, _Out_writes_(BufferCount) WCHAR* Buffer, _In_ USHORT BufferCount)
+{
+    if ( !Volume || !Buffer || BufferCount < 3 )
+        return 0;
+
+    Buffer[0] = L'\0';
+
+    PDEVICE_OBJECT diskDevice = nullptr;
+    NTSTATUS st = FltGetDiskDeviceObject(Volume, &diskDevice);
+    if ( !NT_SUCCESS(st) || !diskDevice )
+        return 0;
+
+    UNICODE_STRING dosName = {0};
+    st = IoVolumeDeviceToDosName(diskDevice, &dosName);
+    ObDereferenceObject(diskDevice);
+
+    if ( !NT_SUCCESS(st) || dosName.Length == 0 )
+    {
+        if ( dosName.Buffer )
+            ExFreePool(dosName.Buffer);
+        return 0;
+    }
+
+    USHORT copyChars = dosName.Length / sizeof(WCHAR);
+    if ( copyChars >= BufferCount )
+        copyChars = BufferCount - 1;
+
+    RtlCopyMemory(Buffer, dosName.Buffer, copyChars * sizeof(WCHAR));
+    Buffer[copyChars] = L'\0';
+
+    ExFreePool(dosName.Buffer);
+    return copyChars;
+}
+
+
+// ---- Communication port callbacks ----
+
 namespace Comms
 {
+
+// Convert a usermode event HANDLE to a kernel PKEVENT via ObReferenceObjectByHandle.
+// The previous event reference (if any) is released atomically.
 NTSTATUS
 HandleIoSetEventPointer(PHANDLE pHandle)
 {
@@ -105,7 +139,6 @@ PortConnectCallback(
     UNREFERENCED_PARAMETER(SizeOfContext);
     UNREFERENCED_PARAMETER(ConnectionPortCookie);
 
-    // TODO (maybe) handle multiple clients
     if ( Context->CommunicationClientPorts[0] )
     {
         return STATUS_ALREADY_REGISTERED;
@@ -128,6 +161,7 @@ PortDisconnectCallback(PVOID ConnectionCookie)
     Context->CommunicationClientPorts[0] = nullptr;
 }
 
+// IOCTL dispatch. Currently only SetActivityEvent (code 0x801) is handled.
 NTSTATUS
 PortMessageCallback(
     PVOID PortCookie,
@@ -151,7 +185,6 @@ PortMessageCallback(
     cursor += sizeof(u32);
 
     u32 code = *((u32*)InputBuffer);
-
 
     switch ( code )
     {
@@ -178,31 +211,40 @@ PortMessageCallback(
 
 } // namespace Comms
 
-// Usermode에 Dump 알림만 하는 함수
+
+// ---- Shared memory queue: producer side ----
+
+/*
+ * Enqueue a detection event into the lock-free circular queue.
+ *
+ * Called from IRP pre-operation callbacks at IRQL <= APC_LEVEL.
+ * Paged data (process name, file path, volume name) is copied into stack
+ * buffers before the SEH block to prevent page faults at elevated IRQL.
+ * KeSetEvent is safe up to DISPATCH_LEVEL and is guarded by IsUnloading
+ * to prevent use-after-free during driver teardown.
+ */
 static NTSTATUS
-NotifyUsermode(ULONG ProcessId, PCUNICODE_STRING FilePath, ULONG IrpMajorFunction, ULONG FileInfoClass)
+NotifyUsermode(ULONG ProcessId, PCUNICODE_STRING FilePath, PFLT_VOLUME Volume, ULONG IrpMajorFunction, ULONG FileInfoClass)
 {
     if ( !Context || !Context->SharedData )
     {
         return STATUS_UNSUCCESSFUL;
     }
 
-    // 핸들 없이 바로 EPROCESS 획득 (최소 권한)
     PEPROCESS Process = nullptr;
     NTSTATUS Status   = PsLookupProcessByProcessId(UlongToHandle(ProcessId), &Process);
     if ( !NT_SUCCESS(Status) )
     {
         return Status;
     }
-    // *** SPINLOCK 획득 전에 PAGED MEMORY 데이터 복사 (BSOD 방지) ***
+
     WCHAR filePathBuffer[128]   = {0};
     WCHAR processNameBuffer[64] = {0};
+    WCHAR volumeDosName[8]      = {0};
 
-    // 프로세스 이름 복사 (PASSIVE_LEVEL에서)
     PUCHAR processName = PsGetProcessImageFileName(Process);
     if ( processName )
     {
-        // 커널 모드에서 ANSI to Unicode 변환 (RtlAnsiStringToUnicodeString 사용)
         ANSI_STRING ansiString;
         UNICODE_STRING unicodeString;
 
@@ -211,22 +253,15 @@ NotifyUsermode(ULONG ProcessId, PCUNICODE_STRING FilePath, ULONG IrpMajorFunctio
         unicodeString.Length        = 0;
         unicodeString.MaximumLength = sizeof(processNameBuffer);
 
-        NTSTATUS status = RtlAnsiStringToUnicodeString(&unicodeString, &ansiString, FALSE);
-        if ( !NT_SUCCESS(status) )
+        if ( !NT_SUCCESS(RtlAnsiStringToUnicodeString(&unicodeString, &ansiString, FALSE)) )
         {
-            // 실패 시 빈 문자열
             processNameBuffer[0] = L'\0';
         }
     }
 
-    // 파일 경로 복사
     if ( FilePath && FilePath->Length > 0 )
     {
-        // 버퍼 크기 제한: 128 WCHAR (127 + null terminator)
-        size_t maxCopyLen   = 127;
-        size_t availableLen = FilePath->Length / sizeof(WCHAR);
-        size_t copyLen      = min(availableLen, maxCopyLen);
-
+        size_t copyLen = min((size_t)(FilePath->Length / sizeof(WCHAR)), (size_t)127);
         if ( copyLen > 0 )
         {
             RtlCopyMemory(filePathBuffer, FilePath->Buffer, copyLen * sizeof(WCHAR));
@@ -234,98 +269,89 @@ NotifyUsermode(ULONG ProcessId, PCUNICODE_STRING FilePath, ULONG IrpMajorFunctio
         filePathBuffer[copyLen] = L'\0';
     }
 
+    if ( Volume && KeGetCurrentIrql() <= APC_LEVEL )
+    {
+        GetVolumeDosName(Volume, volumeDosName, sizeof(volumeDosName) / sizeof(WCHAR));
+    }
+
     ObDereferenceObject(Process);
 
-    // *** Null 체크 (초기화 전 접근 방지) ***
     if ( !Context || !Context->SharedData )
     {
         return STATUS_UNSUCCESSFUL;
     }
 
-    // *** Paged memory 접근 보호 (DISPATCH_LEVEL에서 안전) ***
     NTSTATUS writeStatus = STATUS_UNSUCCESSFUL;
     __try
     {
-        // *** Lock-free queue (Spinlock 제거 - IRQL 문제 해결) ***
         PCANARY_SHARED_QUEUE pQueue = (PCANARY_SHARED_QUEUE)Context->SharedData;
 
-        // 큐에 쓸 위치 계산 - Atomic increment
         LONG currentWrite = InterlockedIncrement(&pQueue->WritePos) - 1;
 
-        // 안전한 모듈로 연산 (음수 방지)
-        LONG writeIndex;
-        if ( currentWrite >= 0 )
+        if ( currentWrite < 0 )
         {
-            writeIndex = currentWrite % CANARY_QUEUE_SIZE;
-        }
-        else
-        {
-            // WritePos가 오버플로우 (2^31 초과) - 리셋
+            // Integer overflow after 2^31 events; reset both positions.
             InterlockedExchange(&pQueue->WritePos, 0);
             InterlockedExchange(&pQueue->ReadPos, 0);
             writeStatus = STATUS_UNSUCCESSFUL;
             __leave;
         }
 
-        // 경계 검사
+        LONG writeIndex = currentWrite % CANARY_QUEUE_SIZE;
         if ( writeIndex < 0 || writeIndex >= CANARY_QUEUE_SIZE )
         {
             writeStatus = STATUS_UNSUCCESSFUL;
             __leave;
         }
 
-        // 큐 오버플로우 체크 (통계만) - Atomic read로 변경
+        // Track overflow; older events are silently overwritten.
         LONG currentRead = InterlockedOr(&pQueue->ReadPos, 0);
-        LONG queueUsed   = currentWrite - currentRead;
-        if ( queueUsed >= CANARY_QUEUE_SIZE )
+        if ( currentWrite - currentRead >= CANARY_QUEUE_SIZE )
         {
-            // 큐가 가득 찬 경우 통계만 기록 (이벤트 덮어쓰기)
             InterlockedIncrement((LONG*)&pQueue->OverflowCount);
         }
 
-        // 이벤트 데이터 쓰기
         PCANARY_EVENT pEvent = &pQueue->Events[writeIndex];
 
         pEvent->SuspendedPid         = ProcessId;
         pEvent->IrpType              = IrpMajorFunction;
         pEvent->FileInformationClass = FileInfoClass;
-        pEvent->NeedsResume          = (IrpMajorFunction == IRP_MJ_READ || IrpMajorFunction == IRP_MJ_CREATE ||
-                               IrpMajorFunction == IRP_MJ_SET_INFORMATION) ?
-                                           1 :
-                                           0;
         pEvent->SequenceNumber       = (ULONG)currentWrite;
+
+        // CREATE / READ / SET_INFORMATION: resume after dump.
+        // WRITE / CLEANUP: keep process suspended pending content verification.
+        pEvent->NeedsResume = (IrpMajorFunction == IRP_MJ_READ ||
+                               IrpMajorFunction == IRP_MJ_CREATE ||
+                               IrpMajorFunction == IRP_MJ_SET_INFORMATION) ? 1 : 0;
 
         RtlCopyMemory(pEvent->ProcessName, processNameBuffer, sizeof(processNameBuffer));
         RtlCopyMemory(pEvent->CanaryFilePath, filePathBuffer, sizeof(filePathBuffer));
+        RtlCopyMemory(pEvent->VolumeDosName, volumeDosName, sizeof(volumeDosName));
         KeQuerySystemTime(&pEvent->DetectionTime);
 
-        // 통계 증가
         InterlockedIncrement((LONG*)&pQueue->TotalDetections);
         InterlockedExchange(&pQueue->EventFlag, 1);
 
-        // ActivityEvent 시그널 (KeSetEvent는 DISPATCH_LEVEL까지 안전)
-        // IsUnloading 체크 추가 (use-after-free 방지)
         if ( Context && !InterlockedOr((PLONG)&Context->IsUnloading, 0) && Context->ActivityEvent )
         {
-            KIRQL irql = KeGetCurrentIrql();
-            if ( irql <= DISPATCH_LEVEL )
+            if ( KeGetCurrentIrql() <= DISPATCH_LEVEL )
             {
                 KeSetEvent(Context->ActivityEvent, IO_NO_INCREMENT, FALSE);
             }
-            // IRQL > DISPATCH_LEVEL인 경우 이벤트 시그널 불가
         }
 
         writeStatus = STATUS_SUCCESS;
     }
     __except (EXCEPTION_EXECUTE_HANDLER)
     {
-        // Page fault 발생 (DISPATCH_LEVEL에서 paged memory 접근)
-        // 조용히 실패 (로깅하면 또 page fault 발생 가능)
         writeStatus = STATUS_UNSUCCESSFUL;
     }
 
     return writeStatus;
 }
+
+
+// ---- Driver entry and unload ----
 
 NTSTATUS
 DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath)
@@ -337,7 +363,6 @@ DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath)
     UNICODE_STRING name = RTL_CONSTANT_STRING(PORT_PATH_WIDE);
     PSECURITY_DESCRIPTOR sd {nullptr};
 
-
     dbg(L"Creating driver global context");
     Context = new GlobalContext();
     if ( !Context )
@@ -348,11 +373,9 @@ DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath)
     ok(L"Context created");
     Context->IsUnloading = 0;
 
-    Context->DriverObject = DriverObject;
-    ok(L"DriverObject saved at %p", DriverObject);
-
+    Context->DriverObject    = DriverObject;
     Context->FilePathPattern = RTL_CONSTANT_STRING(MAGIC_FILENAME_PATTERN);
-    ok(L"Filtering operations for canary file pattern: %wZ", &Context->FilePathPattern);
+    ok(L"Filtering for canary pattern: %wZ", &Context->FilePathPattern);
 
     Status = ::FltBuildDefaultSecurityDescriptor(&sd, FLT_PORT_ALL_ACCESS);
     if ( !NT_SUCCESS(Status) )
@@ -370,7 +393,6 @@ DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath)
         goto Cleanup;
     }
 
-
     Status = ::FltCreateCommunicationPort(
         Context->FilterHandle,
         &Context->CommunicationServerPort,
@@ -386,7 +408,6 @@ DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath)
         goto Cleanup;
     }
 
-
     Status = ::FltStartFiltering(Context->FilterHandle);
     if ( !NT_SUCCESS(Status) )
     {
@@ -399,7 +420,7 @@ DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath)
     Status = InitializeSharedMemory();
     if ( !NT_SUCCESS(Status) )
     {
-        err(L"InitializeSharedMemory() failed = %08x", Status);
+        err(L"InitializeSharedMemory() failed=%08x", Status);
         goto Cleanup;
     }
 
@@ -413,12 +434,18 @@ Cleanup:
     {
         Context->Cleanup();
         delete Context;
-        ok(L"Context deleted");
     }
 
     return Status;
 }
 
+/*
+ * Create a named section and map it into system address space.
+ * MmMapViewInSystemSpace is used because IRP callbacks fire in arbitrary
+ * process contexts; system space is accessible from all of them.
+ * SEC_NOCACHE bypasses the cache manager for consistent cross-context reads.
+ * The kernel initializes all queue fields; usermode must not reset them.
+ */
 static NTSTATUS
 InitializeSharedMemory()
 {
@@ -429,7 +456,6 @@ InitializeSharedMemory()
     maxSize.QuadPart                         = SHARED_MEMORY_SIZE;
     PSECURITY_DESCRIPTOR pSecurityDescriptor = NULL;
 
-    // 보안 설명자 생성
     Status = FltBuildDefaultSecurityDescriptor(&pSecurityDescriptor, GENERIC_ALL);
     if ( !NT_SUCCESS(Status) )
     {
@@ -437,7 +463,6 @@ InitializeSharedMemory()
         return Status;
     }
 
-    // Section 생성
     InitializeObjectAttributes(&oa, &sectionName, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, pSecurityDescriptor);
 
     Status = ZwCreateSection(
@@ -446,7 +471,7 @@ InitializeSharedMemory()
         &oa,
         &maxSize,
         PAGE_READWRITE,
-        SEC_COMMIT | SEC_NOCACHE, // SEC_NOCACHE 추가 (캐시 우회)
+        SEC_COMMIT | SEC_NOCACHE,
         NULL);
 
     if ( pSecurityDescriptor )
@@ -460,16 +485,11 @@ InitializeSharedMemory()
         return Status;
     }
 
-    // *** 핵심: MmMapViewInSystemSpace 사용 ***
-    // 시스템 주소 공간에 매핑 (모든 프로세스 컨텍스트에서 접근 가능)
     PVOID pSectionObject = NULL;
-    Status               = ObReferenceObjectByHandle(
+    Status = ObReferenceObjectByHandle(
         Context->SharedMemorySectionHandle,
-        SECTION_ALL_ACCESS,
-        NULL,
-        KernelMode,
-        &pSectionObject,
-        NULL);
+        SECTION_ALL_ACCESS, NULL, KernelMode,
+        &pSectionObject, NULL);
 
     if ( !NT_SUCCESS(Status) )
     {
@@ -478,13 +498,10 @@ InitializeSharedMemory()
         return Status;
     }
 
-    ok(L"Section Object obtained at %p", pSectionObject);
-
     SIZE_T viewSize     = SHARED_MEMORY_SIZE;
     PVOID systemAddress = NULL;
 
     Status = MmMapViewInSystemSpace(pSectionObject, &systemAddress, &viewSize);
-
     if ( !NT_SUCCESS(Status) )
     {
         err(L"MmMapViewInSystemSpace failed: %08X", Status);
@@ -493,253 +510,179 @@ InitializeSharedMemory()
         return Status;
     }
 
-    ok(L"Section mapped in system space at %p (accessible from ALL contexts!)", systemAddress);
+    ok(L"Shared memory mapped at %p", systemAddress);
 
-    // 저장
     Context->SharedMemoryKernelVa = systemAddress;
     Context->SharedData           = (PCANARY_SHARED_DATA)systemAddress;
-    Context->SectionVa            = pSectionObject; // Section Object 저장 (나중에 ObDereferenceObject 필요)
+    Context->SectionVa            = pSectionObject;
 
-    // 초기화
     RtlZeroMemory(Context->SharedData, SHARED_MEMORY_SIZE);
-
-    // 큐 포인터 초기화
     PCANARY_SHARED_QUEUE pQueue = (PCANARY_SHARED_QUEUE)Context->SharedData;
-    pQueue->WritePos            = 0;
-    pQueue->ReadPos             = 0;
-    pQueue->EventFlag           = 0;
-    pQueue->TotalDetections     = 0;
-    pQueue->OverflowCount       = 0;
-    pQueue->LastError           = 0;
+    pQueue->WritePos        = 0;
+    pQueue->ReadPos         = 0;
+    pQueue->EventFlag       = 0;
+    pQueue->TotalDetections = 0;
+    pQueue->OverflowCount   = 0;
+    pQueue->LastError       = 0;
 
-    // Spinlock 초기화 (동시 접근 방지)
     KeInitializeSpinLock(&Context->SharedMemoryLock);
-    ok(L"Shared memory spinlock initialized");
-
-    ok(L"Shared memory initialization complete - accessible from all process contexts!");
+    ok(L"Shared memory initialized");
     return STATUS_SUCCESS;
 }
 
+/*
+ * Unload sequence (order is critical):
+ *   1) Set IsUnloading  - prevents new NotifyUsermode calls.
+ *   2) Close comm port  - rejects new client connections.
+ *   3) Unregister filter - stops IRP delivery.
+ *   4) Unmap shared memory - releases the kernel virtual address.
+ *   5) Dereference section object and close the handle.
+ *   6) Release the activity event reference.
+ *   7) Delete the context.
+ */
 NTSTATUS
 MinifilterDriverUnload(FLT_FILTER_UNLOAD_FLAGS Flags)
 {
     UNREFERENCED_PARAMETER(Flags);
     if ( !Context )
-    {
         return STATUS_SUCCESS;
-    }
 
     if ( InterlockedExchange(&Context->IsUnloading, 1) == 1 )
-    {
         return STATUS_SUCCESS;
-    }
 
     ok(L"Unloading driver...");
-
-    // IsUnloading 플래그가 이미 설정되었으므로 NotifyUsermode에서 새로운 IRP 처리가 차단됨
-    // FltUnregisterFilter가 호출되면 필터는 자동으로 새로운 IRP를 받지 않게 됨
 
     if ( Context->CommunicationServerPort )
     {
         FltCloseCommunicationPort(Context->CommunicationServerPort);
         Context->CommunicationServerPort = nullptr;
-        ok(L"Communication server port closed");
     }
 
     if ( Context->FilterHandle )
     {
         FltUnregisterFilter(Context->FilterHandle);
         Context->FilterHandle = nullptr;
-        ok(L"Filter unregistered");
     }
 
     if ( Context->SharedMemoryKernelVa )
     {
         MmUnmapViewInSystemSpace(Context->SharedMemoryKernelVa);
         Context->SharedMemoryKernelVa = nullptr;
-        ok(L"Shared memory unmapped");
     }
 
     if ( Context->SectionVa )
     {
         ObDereferenceObject(Context->SectionVa);
         Context->SectionVa = nullptr;
-        ok(L"Section object dereferenced");
     }
 
     if ( Context->SharedMemorySectionHandle )
     {
         ZwClose(Context->SharedMemorySectionHandle);
         Context->SharedMemorySectionHandle = nullptr;
-        ok(L"Shared memory section closed");
     }
 
-    // ActivityEvent를 먼저 정리하여 NotifyUsermode에서 더 이상 시그널하지 않도록 함
     if ( Context->ActivityEvent )
     {
         ObDereferenceObject(Context->ActivityEvent);
         Context->ActivityEvent = nullptr;
-        ok(L"Activity event object dereferenced");
     }
 
-    // SharedData를 마지막에 null로 설정 (이미 ActivityEvent가 null이므로 안전)
-    Context->SharedData = nullptr;
-
-    if ( Context->CommunicationClientPorts[0] )
-    {
-        Context->CommunicationClientPorts[0] = nullptr;
-        ok(L"Communication client port pointer nulled");
-    }
+    Context->SharedData                  = nullptr;
+    Context->CommunicationClientPorts[0] = nullptr;
 
     delete Context;
     Context = nullptr;
-    ok(L"Context deleted");
-    ok(L"Driver unloaded successfully");
+    ok(L"Driver unloaded");
     return STATUS_SUCCESS;
 }
 
 
-FLT_PREOP_CALLBACK_STATUS
-MinifilterDriverPreWriteOperation(
-    _Inout_ PFLT_CALLBACK_DATA Data,
-    _In_ PCFLT_RELATED_OBJECTS FltObjects,
-    _Flt_CompletionContext_Outptr_ PVOID* CompletionContext)
-{
-    UNREFERENCED_PARAMETER(CompletionContext);
+// ---- Canary file access detection ----
 
+// Returns TRUE if the current IRP targets a canary file in a non-system thread.
+static BOOLEAN
+ShouldProcessCanaryAccess(_In_ PCFLT_RELATED_OBJECTS FltObjects, _Out_ PULONG ProcessId, _Out_ PEPROCESS* Process)
+{
+    if ( !Context || !FltObjects || !FltObjects->FileObject )
+        return FALSE;
+
+    if ( PsIsSystemThread(PsGetCurrentThread()) )
+        return FALSE;
+
+    const auto* fo = FltObjects->FileObject;
+    if ( fo->FileName.Length == 0 )
+        return FALSE;
+
+    *Process   = PsGetCurrentProcess();
+    *ProcessId = HandleToUlong(PsGetCurrentProcessId());
+
+    return FsRtlIsNameInExpression(&Context->FilePathPattern, &fo->FileName, TRUE, NULL);
+}
+
+
+// ---- IRP pre-operation callbacks ----
+
+// Shared handler for CREATE, READ, WRITE, and CLEANUP: detect canary access and enqueue an event.
+static FLT_PREOP_CALLBACK_STATUS
+HandleCanaryAccess(_In_ PCFLT_RELATED_OBJECTS FltObjects, ULONG IrpType)
+{
     PEPROCESS Process;
     ULONG ProcessId;
 
     if ( !ShouldProcessCanaryAccess(FltObjects, &ProcessId, &Process) )
-    {
         return FLT_PREOP_SUCCESS_NO_CALLBACK;
-    }
 
-    const PUNICODE_STRING pFileName = &FltObjects->FileObject->FileName;
-    // 드라이버 로그 출력 제거 (사용자 모드에서 처리 및 로그 출력)
-    // PUCHAR processName = (PUCHAR)PsGetProcessImageFileName(Process);
-    // ok(L"[PRE-WRITE] Canary file write detected! Process='%s' PID=%lu File='%wZ'", ...);
-
-    // Usermode에 알림 (suspend + verify + conditional resume)
-    // Usermode가 파일 내용 검증 후 변경되었으면 영구 suspend
-    NotifyUsermode(ProcessId, pFileName, IRP_MJ_WRITE, 0);
-
-    // Write 허용 (usermode가 검증)
+    NotifyUsermode(ProcessId, &FltObjects->FileObject->FileName, FltObjects->Volume, IrpType, 0);
     return FLT_PREOP_SUCCESS_NO_CALLBACK;
 }
 
-FLT_PREOP_CALLBACK_STATUS
-MinifilterDriverPreCleanupOperation(
-    _Inout_ PFLT_CALLBACK_DATA Data,
-    _In_ PCFLT_RELATED_OBJECTS FltObjects,
-    _Flt_CompletionContext_Outptr_ PVOID* CompletionContext)
-{
-    UNREFERENCED_PARAMETER(Data);
-    UNREFERENCED_PARAMETER(CompletionContext);
-
-    PEPROCESS Process;
-    ULONG ProcessId;
-
-    if ( !ShouldProcessCanaryAccess(FltObjects, &ProcessId, &Process) )
-    {
-        return FLT_PREOP_SUCCESS_NO_CALLBACK;
-    }
-
-    const PUNICODE_STRING pFileName = &FltObjects->FileObject->FileName;
-    // 드라이버 로그 출력 제거 (사용자 모드에서 처리 및 로그 출력)
-    // PUCHAR processName = (PUCHAR)PsGetProcessImageFileName(Process);
-    // ok(L"[CLEANUP] Canary file cleanup! Process='%s' PID=%lu File='%wZ'", ...);
-
-    NotifyUsermode(ProcessId, pFileName, IRP_MJ_CLEANUP, 0);
-
-    return FLT_PREOP_SUCCESS_NO_CALLBACK;
-}
-NTSTATUS
-MinifilterDriverInstanceSetup(
-    _In_ PCFLT_RELATED_OBJECTS FltObjects,
-    _In_ FLT_INSTANCE_SETUP_FLAGS Flags,
-    _In_ DEVICE_TYPE VolumeDeviceType,
-    _In_ FLT_FILESYSTEM_TYPE VolumeFilesystemType)
-{
-    UNREFERENCED_PARAMETER(FltObjects);
-    UNREFERENCED_PARAMETER(Flags);
-    UNREFERENCED_PARAMETER(VolumeDeviceType);
-    UNREFERENCED_PARAMETER(VolumeFilesystemType);
-
-    return STATUS_SUCCESS;
-}
-
-
-FLT_PREOP_CALLBACK_STATUS
-MinifilterDriverDefaultCallback(
-    _Inout_ PFLT_CALLBACK_DATA Data,
-    _In_ PCFLT_RELATED_OBJECTS FltObjects,
-    _Flt_CompletionContext_Outptr_ PVOID* CompletionContext)
-{
-
-    const PUNICODE_STRING pFilename = &FltObjects->FileObject->FileName;
-    ok(L"IRP=%lu, File='%wZ'", Data->Iopb->MajorFunction, pFilename);
-
-    return FLT_PREOP_SUCCESS_NO_CALLBACK;
-}
-
-
-FLT_PREOP_CALLBACK_STATUS
-MinifilterDriverPreReadOperation(
-    _Inout_ PFLT_CALLBACK_DATA Data,
-    _In_ PCFLT_RELATED_OBJECTS FltObjects,
-    _Flt_CompletionContext_Outptr_ PVOID* CompletionContext)
-{
-    UNREFERENCED_PARAMETER(CompletionContext);
-    UNREFERENCED_PARAMETER(Data);
-
-    PEPROCESS Process;
-    ULONG ProcessId;
-
-    if ( !ShouldProcessCanaryAccess(FltObjects, &ProcessId, &Process) )
-    {
-        return FLT_PREOP_SUCCESS_NO_CALLBACK;
-    }
-    const PUNICODE_STRING pFileName = &FltObjects->FileObject->FileName;
-    // 드라이버 로그 출력 제거 (사용자 모드에서 처리 및 로그 출력)
-    // PUCHAR processName = (PUCHAR)PsGetProcessImageFileName(Process);
-    // ok(L"[READ] Canary file read detected! Process='%s' PID=%lu File='%wZ'", ...);
-
-    NotifyUsermode(ProcessId, pFileName, IRP_MJ_READ, 0);
-    return FLT_PREOP_SUCCESS_NO_CALLBACK;
-}
+// Thin wrappers required because the filter manager stores distinct function pointers per IRP type.
 
 FLT_PREOP_CALLBACK_STATUS
 MinifilterDriverPreCreateOperation(
-    _Inout_ PFLT_CALLBACK_DATA Data,
-    _In_ PCFLT_RELATED_OBJECTS FltObjects,
-    _Flt_CompletionContext_Outptr_ PVOID* CompletionContext)
+    _Inout_ PFLT_CALLBACK_DATA Data, _In_ PCFLT_RELATED_OBJECTS FltObjects, _Flt_CompletionContext_Outptr_ PVOID* CompletionContext)
 {
-    UNREFERENCED_PARAMETER(CompletionContext);
     UNREFERENCED_PARAMETER(Data);
-
-    PEPROCESS Process;
-    ULONG ProcessId;
-
-    if ( !ShouldProcessCanaryAccess(FltObjects, &ProcessId, &Process) )
-    {
-        return FLT_PREOP_SUCCESS_NO_CALLBACK;
-    }
-
-    const PUNICODE_STRING pFileName = &FltObjects->FileObject->FileName;
-    // 드라이버 로그 출력 제거 (사용자 모드에서 처리 및 로그 출력)
-    // PUCHAR processName = (PUCHAR)PsGetProcessImageFileName(Process);
-    // ok(L"[CREATE] Canary file create/open detected! Process='%s' PID=%lu File='%wZ'", ...);
-
-    NotifyUsermode(ProcessId, pFileName, IRP_MJ_CREATE, 0);
-    return FLT_PREOP_SUCCESS_NO_CALLBACK;
+    UNREFERENCED_PARAMETER(CompletionContext);
+    return HandleCanaryAccess(FltObjects, IRP_MJ_CREATE);
 }
 
 FLT_PREOP_CALLBACK_STATUS
+MinifilterDriverPreReadOperation(
+    _Inout_ PFLT_CALLBACK_DATA Data, _In_ PCFLT_RELATED_OBJECTS FltObjects, _Flt_CompletionContext_Outptr_ PVOID* CompletionContext)
+{
+    UNREFERENCED_PARAMETER(Data);
+    UNREFERENCED_PARAMETER(CompletionContext);
+    return HandleCanaryAccess(FltObjects, IRP_MJ_READ);
+}
+
+// PRE-WRITE: the write is allowed to proceed; usermode verifies content afterwards.
+// If canary bytes were modified, the process remains suspended.
+FLT_PREOP_CALLBACK_STATUS
+MinifilterDriverPreWriteOperation(
+    _Inout_ PFLT_CALLBACK_DATA Data, _In_ PCFLT_RELATED_OBJECTS FltObjects, _Flt_CompletionContext_Outptr_ PVOID* CompletionContext)
+{
+    UNREFERENCED_PARAMETER(Data);
+    UNREFERENCED_PARAMETER(CompletionContext);
+    return HandleCanaryAccess(FltObjects, IRP_MJ_WRITE);
+}
+
+// PRE-CLEANUP: catches memory-mapped writes that are flushed on handle close.
+FLT_PREOP_CALLBACK_STATUS
+MinifilterDriverPreCleanupOperation(
+    _Inout_ PFLT_CALLBACK_DATA Data, _In_ PCFLT_RELATED_OBJECTS FltObjects, _Flt_CompletionContext_Outptr_ PVOID* CompletionContext)
+{
+    UNREFERENCED_PARAMETER(Data);
+    UNREFERENCED_PARAMETER(CompletionContext);
+    return HandleCanaryAccess(FltObjects, IRP_MJ_CLEANUP);
+}
+
+// PRE-SET_INFORMATION: blocks DELETE and RENAME at kernel level by returning ACCESS_DENIED
+// before the IRP reaches the filesystem. RENAME is logged but not blocked.
+FLT_PREOP_CALLBACK_STATUS
 MinifilterDriverPreSetInformationOperation(
-    _Inout_ PFLT_CALLBACK_DATA Data,
-    _In_ PCFLT_RELATED_OBJECTS FltObjects,
-    _Flt_CompletionContext_Outptr_ PVOID* CompletionContext)
+    _Inout_ PFLT_CALLBACK_DATA Data, _In_ PCFLT_RELATED_OBJECTS FltObjects, _Flt_CompletionContext_Outptr_ PVOID* CompletionContext)
 {
     UNREFERENCED_PARAMETER(CompletionContext);
 
@@ -747,21 +690,14 @@ MinifilterDriverPreSetInformationOperation(
     ULONG ProcessId;
 
     if ( !ShouldProcessCanaryAccess(FltObjects, &ProcessId, &Process) )
-    {
         return FLT_PREOP_SUCCESS_NO_CALLBACK;
-    }
 
     FILE_INFORMATION_CLASS FileInfoClass = Data->Iopb->Parameters.SetFileInformation.FileInformationClass;
     const PUNICODE_STRING pFileName      = &FltObjects->FileObject->FileName;
-    PUCHAR processName                   = (PUCHAR)PsGetProcessImageFileName(Process);
 
     if ( FileInfoClass == FileDispositionInformation || FileInfoClass == FileDispositionInformationEx )
     {
-        // DELETE 차단은 중요한 이벤트이므로 로그 유지 (드라이버 로그는 커널 디버거에서만 보임)
-        // 사용자 모드에서 처리 및 로그 출력
-        NotifyUsermode(ProcessId, pFileName, IRP_MJ_SET_INFORMATION, FileInfoClass);
-
-        // **DELETE 차단**
+        NotifyUsermode(ProcessId, pFileName, FltObjects->Volume, IRP_MJ_SET_INFORMATION, FileInfoClass);
         Data->IoStatus.Status      = STATUS_ACCESS_DENIED;
         Data->IoStatus.Information = 0;
         return FLT_PREOP_COMPLETE;
@@ -769,59 +705,42 @@ MinifilterDriverPreSetInformationOperation(
 
     if ( FileInfoClass == FileRenameInformation || FileInfoClass == FileRenameInformationEx )
     {
-        // 드라이버 로그 출력 제거 (사용자 모드에서 처리 및 로그 출력)
-        // ok(L"[RENAME] Canary file rename detected! Process='%s' PID=%lu File='%wZ'", ...);
-
-        NotifyUsermode(ProcessId, pFileName, IRP_MJ_SET_INFORMATION, FileInfoClass);
+        NotifyUsermode(ProcessId, pFileName, FltObjects->Volume, IRP_MJ_SET_INFORMATION, FileInfoClass);
     }
 
     return FLT_PREOP_SUCCESS_NO_CALLBACK;
 }
 
-static BOOLEAN
-ShouldProcessCanaryAccess(_In_ PCFLT_RELATED_OBJECTS FltObjects, _Out_ PULONG ProcessId, _Out_ PEPROCESS* Process)
+NTSTATUS
+MinifilterDriverInstanceSetup(
+    _In_ PCFLT_RELATED_OBJECTS FltObjects, _In_ FLT_INSTANCE_SETUP_FLAGS Flags,
+    _In_ DEVICE_TYPE VolumeDeviceType, _In_ FLT_FILESYSTEM_TYPE VolumeFilesystemType)
 {
-    if ( PsIsSystemThread(PsGetCurrentThread()) )
-    {
-        return FALSE;
-    }
-
-    // 2. 프로세스 정보 가져오기
-    *Process   = PsGetCurrentProcess();
-    *ProcessId = HandleToUlong(PsGetCurrentProcessId());
-
-    // 5. 파일 이름 매칭
-    const PUNICODE_STRING pFileName = &FltObjects->FileObject->FileName;
-    if ( FsRtlIsNameInExpression(&Context->FilePathPattern, pFileName, TRUE, NULL) == FALSE )
-    {
-        return FALSE;
-    }
-
-    return TRUE;
+    UNREFERENCED_PARAMETER(FltObjects);
+    UNREFERENCED_PARAMETER(Flags);
+    UNREFERENCED_PARAMETER(VolumeDeviceType);
+    UNREFERENCED_PARAMETER(VolumeFilesystemType);
+    return STATUS_SUCCESS;
 }
 
 
-const FLT_OPERATION_REGISTRATION Callbacks[] = {
-    {IRP_MJ_CREATE, 0, MinifilterDriverPreCreateOperation, nullptr},
-    {IRP_MJ_READ, 0, MinifilterDriverPreReadOperation, nullptr},       // 파일 읽기 감지
-    {IRP_MJ_WRITE, 0, MinifilterDriverPreWriteOperation, nullptr},     // 파일 쓰기 감지 (PRE로 변경)
-    {IRP_MJ_CLEANUP, 0, MinifilterDriverPreCleanupOperation, nullptr}, // Memory-mapped 파일 변경 감지
-    {IRP_MJ_SET_INFORMATION, 0, MinifilterDriverPreSetInformationOperation, nullptr},
+// ---- Filter registration ----
 
+const FLT_OPERATION_REGISTRATION Callbacks[] = {
+    {IRP_MJ_CREATE,          0, MinifilterDriverPreCreateOperation, nullptr},
+    {IRP_MJ_READ,            0, MinifilterDriverPreReadOperation, nullptr},
+    {IRP_MJ_WRITE,           0, MinifilterDriverPreWriteOperation, nullptr},
+    {IRP_MJ_CLEANUP,         0, MinifilterDriverPreCleanupOperation, nullptr},
+    {IRP_MJ_SET_INFORMATION, 0, MinifilterDriverPreSetInformationOperation, nullptr},
     {IRP_MJ_OPERATION_END}};
 
 const FLT_REGISTRATION FilterRegistration = {
-    sizeof(FLT_REGISTRATION),      // Size
-    FLT_REGISTRATION_VERSION,      // Version
-    0,                             // Flags
-    nullptr,                       // Context
-    Callbacks,                     // Operation callbacks
-    MinifilterDriverUnload,        // MiniFilterUnload
-    MinifilterDriverInstanceSetup, // InstanceSetup
-    nullptr,                       // InstanceQueryTeardown
-    nullptr,                       // InstanceTeardownStart
-    nullptr,                       // InstanceTeardownComplete
-    nullptr,                       // GenerateFileName
-    nullptr,                       // GenerateDestinationFileName
-    nullptr                        // NormalizeNameComponent
+    sizeof(FLT_REGISTRATION),
+    FLT_REGISTRATION_VERSION,
+    0,
+    nullptr,
+    Callbacks,
+    MinifilterDriverUnload,
+    MinifilterDriverInstanceSetup,
+    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr
 };
