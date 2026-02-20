@@ -610,7 +610,7 @@ ShouldProcessCanaryAccess(_In_ PCFLT_RELATED_OBJECTS FltObjects, _Out_ PULONG Pr
     if ( PsIsSystemThread(PsGetCurrentThread()) )
         return FALSE;
 
-    const auto* fo = FltObjects->FileObject;
+    auto* fo = FltObjects->FileObject;
     if ( fo->FileName.Length == 0 )
         return FALSE;
 

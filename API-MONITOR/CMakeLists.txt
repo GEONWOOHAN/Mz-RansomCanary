@@ -14,7 +14,8 @@ if(DETOURS_ROOT)
     set(DETOURS_LIB_DIR "${DETOURS_ROOT}/lib.X64")   # lib.X86 for 32-bit builds
     set(DETOURS_LIB     "${DETOURS_LIB_DIR}/detours.lib")
 else()
-    find_package(detours CONFIG REQUIRED)   # vcpkg
+    find_path(DETOURS_INCLUDE_DIRS "detours/detours.h")
+    find_library(DETOURS_LIBRARY detours REQUIRED)
 endif()
 
 # ── FindWDK ────────────────────────────────────────────────────────────────

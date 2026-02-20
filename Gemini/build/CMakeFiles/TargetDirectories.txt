@@ -1,0 +1,3 @@
+C:/Users/gunwo/Documents/GitHub/Mz-RansomCanary/Gemini/build/CMakeFiles/GEMINI.dir
+C:/Users/gunwo/Documents/GitHub/Mz-RansomCanary/Gemini/build/CMakeFiles/ALL_BUILD.dir
+C:/Users/gunwo/Documents/GitHub/Mz-RansomCanary/Gemini/build/CMakeFiles/ZERO_CHECK.dir

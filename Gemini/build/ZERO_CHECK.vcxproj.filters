@@ -1,0 +1,13 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<Project ToolsVersion="17.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup>
+    <CustomBuild Include="C:\Users\gunwo\Documents\GitHub\Mz-RansomCanary\Gemini\build\CMakeFiles\cc01f350189d5d266d04e088f1bbf5e9\generate.stamp.rule">
+      <Filter>CMake Rules</Filter>
+    </CustomBuild>
+  </ItemGroup>
+  <ItemGroup>
+    <Filter Include="CMake Rules">
+      <UniqueIdentifier>{72467AFE-9815-3025-BADA-68CDEEB7A2A9}</UniqueIdentifier>
+    </Filter>
+  </ItemGroup>
+</Project>
