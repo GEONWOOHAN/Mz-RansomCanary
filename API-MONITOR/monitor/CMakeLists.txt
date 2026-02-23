@@ -32,7 +32,7 @@ target_compile_definitions(monitor PRIVATE
 
 target_compile_options(monitor PRIVATE
     /W4
-    /WX-        # warnings-as-errors off (논문 빌드 안정성)
+    /WX-        # warnings-as-errors off (build stability)
     /MP         # parallel compile
     $<$<CONFIG:Release>:/O2 /GL>
     $<$<CONFIG:Debug>:/Od /Zi>

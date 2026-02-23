@@ -1,11 +1,6 @@
 # ── Hook DLL ──────────────────────────────────────────────────────────────
-# 64-bit (64.dll) 과 32-bit (32.dll) 두 개를 빌드해야 합니다.
-#
-# 64-bit: cmake -B build64 -A x64  → dll/64.dll
-# 32-bit: cmake -B build32 -A Win32 → dll/32.dll
-#
-# 두 아키텍처를 단일 cmake --build로 생성하려면 Visual Studio generator의
-# multi-arch 기능을 사용하거나 위처럼 별도 빌드 디렉터리를 사용하세요.
+# 64-bit: cmake -B build64 -A x64    → bin/Release/64.dll
+# 32-bit: cmake -B build32 -A Win32  → bin/Release/32.dll
 
 add_library(hookdll SHARED
     dllmain.cpp
@@ -23,8 +18,13 @@ if(DETOURS_ROOT)
     target_include_directories(hookdll PRIVATE "${DETOURS_ROOT}/include")
     target_link_libraries(hookdll PRIVATE "${_det_lib}")
 else()
-    target_link_libraries(hookdll PRIVATE detours::detours)   # vcpkg
+    # vcpkg installs detours without a CMake config file, so use find_path/find_library.
+    find_path(DETOURS_INCLUDE_DIR NAMES detours/detours.h REQUIRED)
+    find_library(DETOURS_LIBRARY NAMES detours REQUIRED)
+    target_include_directories(hookdll PRIVATE "${DETOURS_INCLUDE_DIR}")
+    target_link_libraries(hookdll PRIVATE "${DETOURS_LIBRARY}")
 endif()
+
 
 target_include_directories(hookdll PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}"
@@ -59,7 +59,7 @@ target_link_options(hookdll PRIVATE
     /SUBSYSTEM:WINDOWS
 )
 
-# 아키텍처에 따라 출력 이름 결정: 64.dll 또는 32.dll
+# Output name is derived from pointer width: 64.dll (x64) or 32.dll (x86)
 if(CMAKE_SIZEOF_VOID_P EQUAL 8)
     set_target_properties(hookdll PROPERTIES OUTPUT_NAME "64")
 else()

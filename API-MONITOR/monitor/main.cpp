@@ -1,10 +1,6 @@
 /*
- * main.cpp — Monitor entry point.
- *
- * Initialises the monitor: acquires SeDebugPrivilege, loads the hash whitelist,
- * installs and connects to the image-load notify kernel driver, starts the IOCTL
- * listener thread, and launches the canary process. The main thread then polls
- * for new processes and listens for ESC to exit.
+ * main.cpp — Monitor entry point: initialises privileges, whitelist, driver
+ * connection, IOCTL listener thread, and canary process.
  */
 
 #include "logger.h"
@@ -29,7 +25,7 @@ HANDLE            g_DriverHandle = INVALID_HANDLE_VALUE;
 std::atomic<bool> g_DriverRunning(true);
 std::thread       g_DriverListener;
 
-// ── Utilities ─────────────────────────────────────────────────────────────
+// ── Utilities ──
 
 static void EnableSeDebug() {
     HANDLE tok=nullptr;
@@ -57,7 +53,7 @@ static std::vector<ProcessInfo> EnumProcs() {
     CloseHandle(s); return v;
 }
 
-// ── Canary monitor launcher ───────────────────────────────────────────────
+// ── Canary monitor launcher ──
 
 static void LaunchCanaryMonitor() {
     static std::atomic<bool> launched{false};
@@ -98,7 +94,7 @@ static void LaunchCanaryMonitor() {
     } else LOG_LINE("[CANARY] CreateProcess GLE="+std::to_string(GetLastError()));
 }
 
-// ── Console helpers ───────────────────────────────────────────────────────
+// ── Console helpers ──
 
 static int GetConsoleWidth() {
     HANDLE h=GetStdHandle(STD_OUTPUT_HANDLE);
@@ -111,7 +107,7 @@ static void PrintCentered(const std::string& t) {
     gLog.log(std::string(pad<0?0:pad,' ')+t);
 }
 
-// ── main ──────────────────────────────────────────────────────────────────
+// ── main ──
 
 int main() {
     LaunchCanaryMonitor();

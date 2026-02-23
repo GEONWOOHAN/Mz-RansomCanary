@@ -1,14 +1,6 @@
-/*
- * trust.cpp — Process trust evaluation implementation.
- *
- * Provides two complementary trust signals:
- *   1. Digital signature: WinVerifyTrust (embedded PE) with SHA-256/SHA-1
- *      catalog fallback via the Windows Authenticode infrastructure.
- *   2. Hash whitelist: a SHA-256 set loaded from whitelist.txt at startup;
- *      processes whose executables match a whitelisted hash are skipped.
- *
- * A name-based process whitelist (g_wl_set) suppresses known-safe system
- * processes before signature checks are performed.
+﻿/*
+ * trust.cpp  Process trust evaluation: Authenticode signature verification
+ * and SHA-256 hash whitelist lookup.
  */
 
 #include "trust.h"
@@ -37,7 +29,7 @@
 
 #define HP_HASHVALUE 0x0002
 
-// ── SHA-1 ─────────────────────────────────────────────────────────────────
+// ── SHA-1 ──
 
 static bool ComputeFileSHA1(const std::wstring& filePath, BYTE* hash, DWORD hashSize) {
     if (!hash || hashSize < 20) return false;
@@ -58,7 +50,7 @@ static bool ComputeFileSHA1(const std::wstring& filePath, BYTE* hash, DWORD hash
     return ok;
 }
 
-// ── SHA-256 ───────────────────────────────────────────────────────────────
+// ── SHA-256 ──
 
 bool ComputeFileSHA256(const std::wstring& filePath, BYTE* hash, DWORD hashSize) {
     if (!hash || hashSize < 32) { LOG_LINE("[HASH] Invalid hash buffer"); return false; }
@@ -89,7 +81,7 @@ bool ComputeFileSHA256(const std::wstring& filePath, BYTE* hash, DWORD hashSize)
     return res;
 }
 
-// ── Catalog signature verification ───────────────────────────────────────
+// ── Catalog signature verification ──
 
 static bool VerifyCatalogSignature(const std::wstring& filePath) {
     HMODULE hWT = GetModuleHandleW(L"wintrust.dll");
@@ -149,7 +141,7 @@ static bool VerifyCatalogSignature(const std::wstring& filePath) {
     return false;
 }
 
-// ── Digital signature verification ───────────────────────────────────────
+// ── Digital signature verification ──
 
 SignatureVerifyResult VerifyDigitalSignature(const std::wstring& filePath) {
     SignatureVerifyResult r{false,false,0,""};
@@ -198,7 +190,7 @@ SignatureVerifyResult VerifyProcessSignature(HANDLE hProcess, DWORD pid) {
     return VerifyDigitalSignature(std::wstring(path));
 }
 
-// ── Name-based whitelist ──────────────────────────────────────────────────
+// ── Name-based whitelist ──
 
 static std::unordered_set<std::string> g_wl_set;
 static std::once_flag g_wl_once;
@@ -251,7 +243,7 @@ bool IsWL(const std::string& name) {
     return g_wl_set.find(BaseNameLower(name))!=g_wl_set.end();
 }
 
-// ── Hash whitelist (SHA-256, loaded from whitelist.txt) ───────────────────
+// ── Hash whitelist (SHA-256) ──
 
 static std::unordered_set<std::string> g_WhitelistHashes;
 static std::mutex g_WhitelistMutex;

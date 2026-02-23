@@ -85,7 +85,7 @@ private:
     std::ofstream file_;
 };
 
-static AsyncLogger gLog;
+extern AsyncLogger gLog;
 
 #define LOG_LINE(msg) \
     do { std::string _m = "[" + Now() + "] " + (msg); gLog.log(_m); } while(0)

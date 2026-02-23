@@ -1,6 +1,6 @@
 # GeminiAnalyzer
 
-> Part of the **Mz-RansomCanary** project — a PE binary ransomware classifier that combines Google Gemini AI with static heuristic analysis.
+> A PE binary ransomware classifier that combines Google Gemini AI with static heuristic analysis.
 
 ---
 
